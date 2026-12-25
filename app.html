@@ -214,6 +214,7 @@ select.col { width: 150px; }
         <div class="pad tools">
           <button class="btn" id="btnSym" type="button">对称化</button>
           <button class="btn" id="btnAnti" type="button">反对称化</button>
+          <button class="btn" id="btnCalc" type="button">列运算</button>
           <button class="btn" id="btnSplit" type="button">拆分 sweep</button>
           <button class="btn" id="btnMerge" type="button">合并 sweep</button>
           <button class="btn" id="btnReset" type="button">还原数据</button>
@@ -1695,6 +1696,67 @@ async function symDialog(kind) {
 }
 $('#btnSym').onclick = () => symDialog('sym');
 $('#btnAnti').onclick = () => symDialog('anti');
+
+// new column = column (÷ × + −) another column or a number, for every selected file
+$('#btnCalc').onclick = async () => {
+  const files = selectedFiles();
+  if (!files.length) { toast('先选文件'); return; }
+  const cols = columnsOf(files);
+  if (!cols.length) { toast('选中的文件里没有数据列'); return; }
+  const a0 = cols.includes(state.y) ? state.y : cols[0];
+  const b0 = cols.find(c => c !== a0 && c !== state.x) || cols[0];
+  const opts = v => cols.map(c => `<option value="${esc(c)}"${c === v ? ' selected' : ''}>${esc(c)}</option>`).join('');
+  const read = form => {
+    const a = formVal(form, 'a'), op = formVal(form, 'op'), byCol = formVal(form, 'kind') === 'col';
+    const b = byCol ? formVal(form, 'bCol') : formVal(form, 'bNum').trim();
+    return { a, op, byCol, b, auto: `${a}${op}${b}` };
+  };
+  const r = await sheet('列运算', `逐行计算，结果作为新列加到文件里，原来的列不变。共 ${files.length} 个文件。`,
+    `<div class="grid2" style="margin-bottom:14px">
+       <label>列<select name="a" id="calcA">${opts(a0)}</select></label>
+       <label>运算<select name="op" id="calcOp"><option value="/">÷ 除以</option><option value="*">× 乘以</option><option value="+">+ 加上</option><option value="-">− 减去</option></select></label></div>
+     <fieldset><legend>和什么算</legend>${radios('kind', [['col', '另一列'], ['num', '一个数']], 'col')}
+       <div class="grid2"><label data-bcol>列<select name="bCol" id="calcBCol">${opts(b0)}</select></label>
+       <label data-bnum>数值<input type="text" name="bNum" id="calcBNum" placeholder="例如 10 或 1e-6" autocomplete="off"></label></div></fieldset>
+     <div class="grid2" style="margin-bottom:14px"><label style="grid-column:1/-1">新列名<input type="text" name="to" id="calcTo" autocomplete="off"></label></div>`,
+    [{ label: '取消', value: null }, { label: '计算', value: 'ok', primary: true }],
+    scrim => {
+      const form = scrim.querySelector('form'), to = scrim.querySelector('#calcTo');
+      let own = false;     // the name follows the formula until the user types one
+      const sync = () => {
+        const v = read(form);
+        scrim.querySelector('[data-bcol]').hidden = !v.byCol;
+        scrim.querySelector('[data-bnum]').hidden = v.byCol;
+        if (!own) to.value = v.auto;
+      };
+      form.addEventListener('input', e => { if (e.target === to) own = to.value.trim() !== ''; else sync(); });
+      form.addEventListener('change', e => { if (e.target !== to) sync(); });
+      sync();
+    });
+  if (!r) return;
+  const { a, op, byCol, b, auto } = read(r.form);
+  const num = Number(b);
+  if (!byCol && (b === '' || !Number.isFinite(num))) { toast('数值要填一个数字'); return; }
+  if (!byCol && op === '/' && num === 0) { toast('不能除以 0'); return; }
+  const to = formVal(r.form, 'to').trim() || auto;
+  let ok = 0, clash = 0;
+  for (const f of files) {
+    // a column computed earlier may be recomputed; imported columns and the inputs are never overwritten
+    if (fm.nodes.get(f).data.columns.includes(to) || to === a || (byCol && to === b)) { clash++; log(`${f}：已经有 ${to} 列，没有覆盖`, true); continue; }
+    try {
+      const res = DP.columnMath(fm.current(f), a, op, byCol ? { col: b } : { value: num }, to);
+      fm.update(f, res.table); ok++;
+      if (res.blank) log(`${f}：${res.blank} 个点算不出有限值（例如除数为 0），已留空`);
+    } catch (e) { log(`${f}：${e.message}`, true); }
+  }
+  if (ok) {
+    clearPoints(false);
+    state.y = to;
+    log(`列运算完成：${ok} 个文件，新列 ${to}${clash ? `；${clash} 个文件已有同名列，没改` : ''}`, clash > 0);
+  }
+  toast(clash ? `${clash} 个文件已有“${to}”列，没改` : ok ? `已添加列 ${to}` : '没有算出结果，详情见底部记录');
+  renderTree(); updateColumns(); plot(); save();
+};
 
 $('#btnSplit').onclick = async () => {
   const files = selectedFiles();

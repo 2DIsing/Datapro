@@ -576,6 +576,26 @@
     return { table: withColumn(t, name, onOriginalX(p.xAll, p.grid, vals, p.r)), column: name, range: p.r, single: p.single };
   }
 
+  // --------------------------------------------------------------- column arithmetic
+  const OPS = { '/': (a, b) => a / b, '*': (a, b) => a * b, '+': (a, b) => a + b, '-': (a, b) => a - b };
+
+  // row by row: column aCol (op) operand, where operand is { col } or { value }.
+  // Rows without a finite result (x/0, missing cells) become NaN; `blank` counts those that had both inputs.
+  function columnMath(t, aCol, op, operand, name) {
+    const byCol = operand.col !== undefined;
+    for (const c of byCol ? [aCol, operand.col] : [aCol]) if (!t.columns.includes(c)) throw new Error(`没有 ${c} 列`);
+    const f = OPS[op], b = byCol ? t.data[operand.col] : null;
+    let blank = 0;
+    const vals = t.data[aCol].map((v, i) => {
+      const p = toNum(v), q = byCol ? toNum(b[i]) : operand.value;
+      const r = f(p, q);
+      if (Number.isFinite(r)) return r;
+      if (!Number.isNaN(p) && !Number.isNaN(q)) blank++;
+      return NaN;
+    });
+    return { table: withColumn(t, name, vals), blank };
+  }
+
   // --------------------------------------------------------------- split
   function fmtE2(v) {
     const [m, e] = v.toExponential(2).split('e');
@@ -932,7 +952,7 @@
     parseTextFile, parseHkFile, detectDataStructure,
     parsePickledStrList, readHdfProject, hdfStoreKeys, readPandasGroup,
     makeLinear, makeCubic, npInterp, linspace,
-    symmetrize, antisymmetrize, splitSweeps,
+    symmetrize, antisymmetrize, columnMath, splitSweeps,
     mergeAll, mergeSequential, mergeSmart, mergeBase,
     toCsv, xyColumns, xyTsv,
   };
