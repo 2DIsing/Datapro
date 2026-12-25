@@ -249,6 +249,7 @@ select.col { width: 150px; }
           <button type="button" data-mode="select" aria-pressed="false">框选</button>
           <button type="button" data-mode="lasso" aria-pressed="false">套索</button>
           <button type="button" data-mode="tap" aria-pressed="false">点选</button>
+          <button type="button" data-mode="ends" aria-pressed="false" title="在一条曲线上点两个端点，选中它们之间的所有点">两端</button>
         </div>
         <button class="btn small" id="btnAuto" type="button">复位视图</button>
         <span class="selinfo" id="selInfo"></span>
@@ -289,6 +290,7 @@ const state = {
   mode: 'gesture',
   zoomed: false,           // view differs from the full-data view
   points: new Map(),       // file -> Set(row index)
+  end: null,               // 两端 mode: the first end picked, { f, idx }
   traceFiles: [],
   plotKey: '',
 };
@@ -553,21 +555,41 @@ function bindPlotEvents(el) {
     plot();
   });
   el.on('plotly_click', ev => {
-    if (state.mode !== 'tap' || !ev || !ev.points || !ev.points.length) return;
+    if (!['tap', 'ends'].includes(state.mode) || !ev || !ev.points || !ev.points.length) return;
     const p = ev.points[0];
     const f = state.traceFiles[p.curveNumber];
     if (!f) return;
     const idx = p.pointIndex ?? p.pointNumber;
     if (!state.points.has(f)) state.points.set(f, new Set());
     const s = state.points.get(f);
-    s.has(idx) ? s.delete(idx) : s.add(idx);
+    if (state.mode === 'ends') pickEnd(f, idx, s);
+    else s.has(idx) ? s.delete(idx) : s.add(idx);
     plot();
   });
 }
+// 两端: the first click marks one end, the second selects every drawn point between them in measuring
+// order (not by X, so the other branch of a back-and-forth sweep is left alone), both ends included
+function pickEnd(f, idx, set) {
+  const end = pendingEnd();
+  if (end && end.f === f && end.idx === idx) { set.delete(idx); state.end = null; return; }
+  if (!end || end.f !== f) {
+    if (end) { if (end.added) state.points.get(end.f).delete(end.idx); toast('两个端点要在同一条曲线上，已改用这个点作起点'); }
+    state.end = { f, idx, added: !set.has(idx) };
+    set.add(idx);
+    return;
+  }
+  const t = fm.current(f), x = t.data[state.x], y = t.data[state.y];
+  const drawn = v => Number.isFinite(DP.toNum(v));
+  for (let i = Math.min(end.idx, idx); i <= Math.max(end.idx, idx); i++) if (drawn(x[i]) && drawn(y[i])) set.add(i);
+  state.end = null;
+  log(`${f}：选中了两端之间的点，这条曲线共选中 ${set.size} 个`);
+}
+// the marked end only counts while it is still highlighted (clearing, deleting or refreshing drops it)
+function pendingEnd() { const e = state.end; return e && state.points.get(e.f)?.has(e.idx) ? e : null; }
 
 function dragModeOf(mode) {
   // in gesture mode touches are handled below; a mouse still pans through Plotly
-  return mode === 'gesture' ? 'pan' : mode === 'tap' ? false : mode;
+  return mode === 'gesture' ? 'pan' : mode === 'tap' || mode === 'ends' ? false : mode;
 }
 
 // ------------------------------------------------------------------ touch gestures (photo-style)
@@ -713,16 +735,19 @@ function trackZoom(el, ctx) {
 function countPoints() { let n = 0; for (const s of state.points.values()) n += s.size; return n; }
 function updatePointUi() {
   const n = countPoints();
-  $('#selInfo').textContent = n ? `已选 ${n} 个点` : '';
+  $('#selInfo').textContent = pendingEnd() ? (state.mode === 'ends' ? '已选一端，再点另一端' : '已选一端，回到“两端”点另一端') : n ? `已选 ${n} 个点` : state.mode === 'ends' ? '在曲线上点第一个端点' : '';
   $('#btnDelPts').hidden = !n;
   $('#btnClearPts').hidden = !n;
 }
-function clearPoints(redraw = true) { state.points.clear(); if (redraw) plot(); else updatePointUi(); }
+function clearPoints(redraw = true) { state.points.clear(); state.end = null; if (redraw) plot(); else updatePointUi(); }
 
 $('#modeSeg').addEventListener('click', e => {
   const b = e.target.closest('button[data-mode]');
   if (!b) return;
   state.mode = b.dataset.mode;
+  // a marked end survives a switch to 手势 / 框放大, so the other end can be looked up by panning or zooming
+  if (state.mode === 'select' || state.mode === 'lasso' || state.mode === 'tap') state.end = null;
+  updatePointUi();
   $('#modeSeg').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b ? 'true' : 'false'));
   $('#plot').classList.toggle('gesture', state.mode === 'gesture');
   if (state.traceFiles.length) Plotly.relayout('plot', { dragmode: dragModeOf(state.mode) });
@@ -745,7 +770,7 @@ $('#btnDelPts').onclick = async () => {
     fm.update(f, DP.takeRows(t, keep));
     files++;
   }
-  state.points.clear();
+  state.points.clear(); state.end = null;
   log(`从 ${files} 个文件中删除了 ${n} 个点`);
   renderTree(); plot(); save();
 };
