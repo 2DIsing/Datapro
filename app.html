@@ -476,7 +476,8 @@ function plot() {
   const files = selectedFiles();
   const x = state.x, y = state.y;
   if (!files.length || !x || !y) {
-    Plotly.purge(el);
+    Plotly.purge(el);          // also drops the Plotly event handlers, so the next plot binds them again
+    el._bound = false; state.plotKey = '';
     el.innerHTML = `<div class="plotempty">${fm.nodes.size ? '在左侧点选文件或文件夹，就会画出 X–Y 曲线。' : '导入数据后在这里画图。'}</div>`;
     state.traceFiles = [];
     updatePointUi();
@@ -528,11 +529,10 @@ function plot() {
   if (key !== state.plotKey) { state.plotKey = key; state.zoomed = false; }
   Plotly.react(el, traces, layout, { responsive: true, displayModeBar: false, scrollZoom: true, doubleClick: 'reset' });
   el.classList.toggle('gesture', state.mode === 'gesture');
-  if (!el._bound) {
-    bindPlotEvents(el);
-    bindTouchGestures(el, { active: () => state.mode === 'gesture', reset: resetView,
-      get zoomed() { return state.zoomed; }, set zoomed(v) { state.zoomed = v; } });
-  }
+  const ctx = { active: () => state.mode === 'gesture', reset: resetView,
+    get zoomed() { return state.zoomed; }, set zoomed(v) { state.zoomed = v; } };
+  if (!el._bound) { bindPlotEvents(el); trackZoom(el, ctx); }
+  if (!el._touch) { el._touch = true; bindTouchGestures(el, ctx); }   // DOM listeners survive a purge
   updatePointUi();
 }
 
@@ -701,6 +701,9 @@ function bindTouchGestures(el, ctx) {
     }, 330);
   }
 
+}
+// Plotly event, lost on purge (unlike the DOM listeners above)
+function trackZoom(el, ctx) {
   el.on('plotly_relayout', ev => {
     if (ev && (ev['xaxis.autorange'] || ev['yaxis.autorange'])) ctx.zoomed = false;
     else if (ev && (ev['xaxis.range[0]'] !== undefined || ev['xaxis.range'])) ctx.zoomed = true;
@@ -2165,7 +2168,8 @@ function openMapView(M, s) {
   }
   const resetView = () => { v.zoomed = false; Plotly.relayout(el, { 'xaxis.autorange': true, 'yaxis.autorange': true }); };
   render(true);
-  bindTouchGestures(el, { active: () => true, reset: resetView, get zoomed() { return v.zoomed; }, set zoomed(x) { v.zoomed = x; } });
+  const touchCtx = { active: () => true, reset: resetView, get zoomed() { return v.zoomed; }, set zoomed(x) { v.zoomed = x; } };
+  bindTouchGestures(el, touchCtx); trackZoom(el, touchCtx);
   q('mvReset').onclick = resetView;
   q('mvSwap').onclick = () => { v.swapped = !v.swapped; v.zoomed = false; render(true); };
 
