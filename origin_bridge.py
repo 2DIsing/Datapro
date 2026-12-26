@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 VERSION = 5
 PORT = 8765
 ALLOWED = {"https://2dising.github.io"}
-IDLE_RELEASE = 20       # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
+IDLE_RELEASE = 2        # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
 IDLE_EXIT = 3600        # 秒。后台运行时这么久没人用就退出，网页需要时会再唤起
 MAX_BODY = 64 * 1024 * 1024
 _SENTINEL = -987654321.0
@@ -689,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < n <= MAX_BODY:
                 raise ValueError
             req = json.loads(self.rfile.read(n).decode("utf-8"))
-            if req["op"] == "quit":         # 安装新版本时用来换下正在运行的旧版本
+            if req["op"] == "quit":         # 网页的“断开”，以及安装新版本时换下旧版本
                 self.reply(200, {"version": VERSION})
                 return JOBS.put(None)
             op = getattr(Origin, "op_" + req["op"])

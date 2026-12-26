@@ -4064,7 +4064,8 @@ const bridgeUpdate = v => (v >= BRIDGE_LATEST ? '' : `<p class="warn">助手有�
 const ORIGIN_TARGET = `<div class="grid2"><label>Graph<select name="ograph"><option value="">当前窗口</option></select></label>
   <label>图层<select name="olayer"><option value="1">1</option></select></label></div>
   <div class="inline"><label class="chkline" data-online><input type="checkbox" name="oall">本图所有图层</label>
-  <button class="btn small" type="button" data-oload>重新读取</button></div>`;
+  <button class="btn small" type="button" data-oload>重新读取</button>
+  <button class="btn small" type="button" data-online data-odisc title="放开 Origin，这样才能关掉它或换一个">断开</button></div>`;
 // Graph / layer picker shared by the two dialogs. form needs [data-ostate] and ORIGIN_TARGET;
 // everything marked data-online stays hidden until the helper has answered.
 function originTarget(form, onChange = () => {}) {
@@ -4130,6 +4131,15 @@ function originTarget(form, onChange = () => {}) {
   el.olayer.addEventListener('change', () => onChange());
   el.oall.addEventListener('change', () => onChange());
   form.querySelector('[data-oload]').addEventListener('click', () => api.load());
+  // the helper quits altogether: with its process gone nothing can keep Origin from closing
+  form.querySelector('[data-odisc]').addEventListener('click', async () => {
+    ++run;
+    try { await originCall('quit'); } catch (e) { if (!e.offline) { toast(e.message); return; } }
+    if (!form.isConnected) return;
+    offline(new Error(''));
+    st.innerHTML = '<p class="note">已断开，现在可以关掉 Origin 或换一个。换好后点“重新读取”，会自动重新连上（之前的上色不能再撤销）。</p>';
+    log('已断开 Origin');
+  });
   st.addEventListener('click', e => { if (e.target.closest('[data-olaunch]')) api.load(true); else if (e.target.closest('[data-oopen]')) openOrigin(); });
   async function openOrigin() {
     const me = ++run;
