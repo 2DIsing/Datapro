@@ -4038,18 +4038,18 @@ async function originCall(op, args = {}) {
   try {
     res = await (await fetch(BRIDGE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...args, op }) })).json();
   } catch (e) { throw Object.assign(new Error('连不上 Origin 助手'), { offline: true }); }
-  if (res.error) throw new Error(res.error);
+  if (res.error) throw Object.assign(new Error(res.error), { noOrigin: !!res.no_origin });
   if (!(res.version >= BRIDGE_VERSION)) throw new Error('Origin 助手版本太旧，请重新下载');
   return res;
 }
 const ORIGIN_LS = 'datapro-origin-installed';     // the helper has run here as an installed one, so its link works
 const BRIDGE_HELP = `<div class="note"><b>还没连上 Origin 助手</b>
-  <p style="margin:6px 0">装过了：<button class="btn small" type="button" data-olaunch>启动助手</button></p>
   <p style="margin:6px 0 0">第一次用，在装了 Origin 的 Windows 电脑上装一次：</p><ol>
   <li><a href="origin_bridge.py" download>下载 origin_bridge.py</a>（需要 <a href="https://www.python.org/downloads/" target="_blank" rel="noopener">Python</a>）</li>
   <li>双击它，等窗口里显示“装好了”</li>
   <li>回到这里点“重新读取”。浏览器问是否允许访问本地网络（或本机上的应用）时，选允许</li></ol>
-  <p style="margin:0">用 Chrome 或 Edge。以后点“Origin”会自动启动助手，不用再做这些。</p></div>`;
+  <p style="margin:0 0 6px">用 Chrome 或 Edge。以后点“Origin”会自动启动助手，不用再做这些。</p>
+  <button class="btn small" type="button" data-olaunch>这台电脑已经装过，启动助手</button></div>`;
 // registered by the helper's installer; opening it only starts the helper
 function launchBridge() {
   const a = document.createElement('a');
@@ -4097,7 +4097,7 @@ function originTarget(form, onChange = () => {}) {
         try { got = await originCall('status'); } catch (e) { err = e; }
         if (me !== run || !form.isConnected) return;       // a newer attempt took over, or the dialog was closed
         if (got) { info = got; break; }
-        if (!err.offline || !launch || (until && Date.now() > until)) { offline(err); return; }
+        if (!err.offline || !launch || (until && Date.now() > until)) { offline(err, until > 0); return; }
         if (!until) {
           until = Date.now() + 25e3;
           st.innerHTML = '<p class="note">正在启动 Origin 助手…浏览器问是否打开时，选打开，并勾上“始终允许”。</p>';
@@ -4114,17 +4114,26 @@ function originTarget(form, onChange = () => {}) {
       online(true); layers(); onChange();
     },
   };
-  function offline(e) {
+  function offline(e, tried) {
     info = null;
     el.ograph.innerHTML = '<option value="">当前窗口</option>';
-    st.innerHTML = e.offline ? BRIDGE_HELP : `<p class="warn">${esc(e.message)}</p>`;
+    st.innerHTML = e.offline ? (tried ? '<p class="warn">助手没有启动。如果浏览器什么都没问，多半是这台电脑还没装过，请按下面的步骤装一次。</p>' : '') + BRIDGE_HELP
+      : `<p class="warn">${esc(e.message)}</p>${e.noOrigin ? '<button class="btn small primary" type="button" data-oopen style="margin-bottom:8px">打开 Origin</button>' : ''}`;
     online(false); layers(); onChange();
   }
   el.ograph.addEventListener('change', () => { layers(); onChange(); });
   el.olayer.addEventListener('change', () => onChange());
   el.oall.addEventListener('change', () => onChange());
   form.querySelector('[data-oload]').addEventListener('click', () => api.load());
-  st.addEventListener('click', e => { if (e.target.closest('[data-olaunch]')) api.load(true); });
+  st.addEventListener('click', e => { if (e.target.closest('[data-olaunch]')) api.load(true); else if (e.target.closest('[data-oopen]')) openOrigin(); });
+  async function openOrigin() {
+    const me = ++run;
+    st.innerHTML = '<p class="note">正在打开 Origin，可能要半分钟左右…</p>';
+    let err;
+    try { if (!(await originCall('open')).ready) err = new Error('Origin 还没准备好，等它打开后点“重新读取”'); } catch (e) { err = e; }
+    if (me !== run || !form.isConnected) return;
+    if (err) offline(err); else api.load();
+  }
   online(false);
   return api;
 }

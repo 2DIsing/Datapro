@@ -28,7 +28,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = 2
+VERSION = 3
 PORT = 8765
 ALLOWED = {"https://2dising.github.io"}
 IDLE_RELEASE = 20       # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
@@ -43,6 +43,10 @@ _COM_GONE = ("RPC_E_DISCONNECTED", "RPC_S_SERVER_UNAVAILABLE", "-2147417848",
 
 class UserError(Exception):
     """要原样显示给用户的错误。"""
+
+
+class NoOrigin(UserError):
+    """Origin 没开；网页据此显示“打开 Origin”按钮。"""
 
 
 def _is_com_gone(e):
@@ -207,6 +211,39 @@ def dispatch():
     raise UserError("连不上 Origin：%s" % last)
 
 
+def origin_exe():
+    """从 COM 注册信息里找 Origin 程序的位置，这样打开的和之后连接的是同一个版本。"""
+    import winreg
+    for progid in ("Origin.ApplicationSI", "Origin.Application"):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, progid + "\\CLSID", 0, winreg.KEY_READ | view) as k:
+                    clsid = winreg.QueryValueEx(k, "")[0]
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "CLSID\\%s\\LocalServer32" % clsid, 0,
+                                    winreg.KEY_READ | view) as k:
+                    cmd = os.path.expandvars(winreg.QueryValueEx(k, "")[0])
+            except OSError:
+                continue
+            m = re.match(r'\s*"?(.+?\.exe)', cmd, re.I)
+            if m and os.path.isfile(m[1]):
+                return m[1]
+    raise UserError("找不到 Origin 的安装位置，请手动打开 Origin")
+
+
+def main_window_open(pid):
+    """这个进程有没有带标题栏的可见窗口（启动画面没有标题栏）。"""
+    import win32gui
+    import win32process
+    found = []
+
+    def check(hwnd, _):
+        if (win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+                and win32gui.GetWindowLong(hwnd, -16) & 0x00C00000 == 0x00C00000):     # GWL_STYLE, WS_CAPTION
+            found.append(hwnd)
+    win32gui.EnumWindows(check, None)
+    return bool(found)
+
+
 class Origin:
     """所有方法都只在主线程里调用（COM 对象不能跨线程用）。"""
 
@@ -221,7 +258,7 @@ class Origin:
             return
         n = running_instances()
         if n == 0:                      # 这时去连会凭空拉起一个空实例
-            raise UserError("没检测到运行中的 Origin，请先打开 Origin 和项目")
+            raise NoOrigin("Origin 还没打开")
         self.app = dispatch()
         if n > 1:
             self.notes.append("检测到 %d 个 Origin 进程，只能连到其中注册的那一个；要换实例，请只留想连的那个" % n)
@@ -313,6 +350,26 @@ class Origin:
     # ==================================================================
     #  网页能调用的操作
     # ==================================================================
+    def op_open(self, a):
+        """像双击图标那样启动 Origin。不能让 COM 去拉起：那样的实例在助手松手后会自己退出。"""
+        import subprocess
+        if running_instances() > 0:
+            return {"ready": True}
+        exe = origin_exe()
+        try:
+            proc = subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
+        except OSError as e:
+            raise UserError("Origin 打不开，请手动打开：%s" % e)
+        # 等主窗口出来再让网页去连：太早连，COM 会以为没有实例而再拉起一个
+        for _ in range(180):
+            time.sleep(0.5)
+            if main_window_open(proc.pid):
+                time.sleep(3)
+                return {"ready": True}
+        return {"ready": False}
+
+    op_open.standalone = True       # 不需要先连上 Origin
+
     def op_status(self, a):
         self.execute("_pn$ = %G;")
         project = self.ltstr("_pn$")
@@ -567,10 +624,11 @@ class Handler(BaseHTTPRequestHandler):
 def run_job(org, op, req):
     org.notes = []
     try:
-        org.connect()
+        if not getattr(op, "standalone", False):
+            org.connect()
         res = op(org, req)
     except UserError as e:
-        res = {"error": str(e)}
+        res = {"error": str(e), "no_origin": isinstance(e, NoOrigin)}
     except Exception as e:
         res = {"error": "助手出错：%s: %s" % (type(e).__name__, e)}
     res["notes"] = org.notes
