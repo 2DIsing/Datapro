@@ -185,6 +185,11 @@ select.col { width: 150px; }
 .sheet .rangerow { display: grid; grid-template-columns: 2em minmax(0, 1fr) 3em; gap: 8px; align-items: center; font-size: 14px; }
 .sheet .grid2 input, .sheet .grid2 select { box-sizing: border-box; }
 .sheet .rangerow input { width: 100%; accent-color: var(--accent); }
+.sheet .proprow { display: grid; grid-template-columns: 24px minmax(0, 1fr) 7em; gap: 8px; align-items: center; font-size: 13px; padding: 2px 0; }
+.sheet .proprow input[type=text] { box-sizing: border-box; width: 100%; }
+.sheet .proprow small { color: var(--muted); font: 11px var(--mono); display: block; overflow-wrap: anywhere; }
+.sheet .cmd { font: 13px var(--mono); background: var(--soft); border-radius: 6px; padding: 6px 8px; user-select: all; overflow-wrap: anywhere; margin: 4px 0; }
+.sheet ol { padding-left: 1.4em; margin: 6px 0; font-size: 14px; }
 .sheet .warn { color: var(--danger); font-size: 13px; }
 .note { font-size: 13px; color: var(--muted); }
 .sheet .grow { flex: 1; }
@@ -222,6 +227,8 @@ select.col { width: 150px; }
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.5 12.5h7.2a2.8 2.8 0 0 0 .4-5.6 4 4 0 0 0-7.7-.9A3.3 3.3 0 0 0 4.5 12.5z"/></svg>Dropbox</button>
       <button class="btn" id="btnPeer" type="button">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3.5 12.5a6.4 6.4 0 0 1 0-9M12.5 3.5a6.4 6.4 0 0 1 0 9M5.6 10.4a3.4 3.4 0 0 1 0-4.8M10.4 5.6a3.4 3.4 0 0 1 0 4.8"/><circle cx="8" cy="8" r="1"/></svg>联机</button>
+      <button class="btn" id="btnOrigin" type="button" title="直接操作这台电脑上打开的 Origin">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2.5 2v11.5H14M4.5 11c2.5 0 3-7 5-7s1.6 4 4 4"/></svg>Origin</button>
       <button class="btn" id="btnExport" type="button">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 10V2M4.5 5.5 8 2l3.5 3.5M2.5 13.5h11"/></svg>导出</button>
       <input type="file" id="fileInput" multiple hidden>
@@ -4023,10 +4030,217 @@ function openMapView(M, s) {
   q('mvSvg').onclick = () => image('svg').catch(e => toast('导出图片失败：' + e.message));
 }
 
+// ------------------------------------------------------------------ Origin, through the local helper
+// The page cannot reach COM, so origin_bridge.py runs next to Origin and listens on this computer only.
+const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1;
+async function originCall(op, args = {}) {
+  let res;
+  try {
+    res = await (await fetch(BRIDGE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...args, op }) })).json();
+  } catch (e) { throw Object.assign(new Error('连不上 Origin 助手'), { offline: true }); }
+  if (res.error) throw new Error(res.error);
+  if (!(res.version >= BRIDGE_VERSION)) throw new Error('Origin 助手版本太旧，请重新下载');
+  return res;
+}
+const BRIDGE_HELP = `<div class="note"><b>还没连上 Origin 助手</b><ol>
+  <li>在装了 Origin 的 Windows 电脑上，用 Chrome 或 Edge 打开这个网页</li>
+  <li><a href="origin_bridge.py" download>下载 origin_bridge.py</a>（需要 Python）</li>
+  <li>第一次先安装依赖：<div class="cmd">pip install pywin32</div></li>
+  <li>打开 Origin 和项目，再在下载目录里运行：<div class="cmd">python origin_bridge.py</div></li>
+  <li>点“重新读取”。浏览器问是否允许访问本地网络（或本机上的应用）时，选允许</li></ol></div>`;
+const ORIGIN_TARGET = `<div class="grid2"><label>Graph<select name="ograph"><option value="">当前窗口</option></select></label>
+  <label>图层<select name="olayer"><option value="1">1</option></select></label></div>
+  <div class="inline"><label class="chkline" data-online><input type="checkbox" name="oall">本图所有图层</label>
+  <button class="btn small" type="button" data-oload>重新读取</button></div>`;
+// Graph / layer picker shared by the two dialogs. form needs [data-ostate] and ORIGIN_TARGET;
+// everything marked data-online stays hidden until the helper has answered.
+function originTarget(form, onChange = () => {}) {
+  const el = form.elements, st = form.querySelector('[data-ostate]');
+  let info = null;
+  const graph = () => info && info.graphs.find(g => g.name === el.ograph.value);
+  const online = on => form.querySelectorAll('[data-online]').forEach(e => { e.hidden = !on; });
+  const layers = () => {
+    const g = graph();
+    el.olayer.innerHTML = (g ? g.layers : [0]).map((n, i) => `<option value="${i + 1}">${i + 1}${g ? `（${n} 条曲线）` : ''}</option>`).join('');
+  };
+  const api = {
+    loaded: () => !!info,
+    info: () => info,
+    // counts: [layer, number of curves] of every targeted layer; empty while not connected
+    get: () => {
+      const g = graph(), layer = Number(el.olayer.value) || 1;
+      const all = g && el.oall.checked;
+      return { graph: g ? g.name : '', layer, counts: !g ? [] : all ? g.layers.map((n, i) => [i + 1, n]) : [[layer, g.layers[layer - 1]]] };
+    },
+    call: async (op, args) => {
+      try { return await originCall(op, args); }
+      catch (e) { if (e.offline) offline(e); throw e; }
+    },
+    load: async () => {
+      if (inFrame) { online(false); st.innerHTML = '<p class="note">控制 Origin 只能在独立网页版里用；这里可以复制 LabTalk。</p>'; return; }
+      st.innerHTML = '<p class="note">正在连接 Origin…</p>';
+      try { info = await originCall('status'); } catch (e) { offline(e); return; }
+      const keep = el.ograph.value;
+      el.ograph.innerHTML = info.graphs.map(g => `<option value="${esc(g.name)}">${esc(g.name)}${g.title && g.title !== g.name ? `（${esc(g.title)}）` : ''}</option>`).join('') || '<option value="">没有 Graph 窗口</option>';
+      const pick = [keep, info.active].find(n => info.graphs.some(g => g.name === n));
+      if (pick) el.ograph.value = pick;
+      st.innerHTML = `<p class="note">已连接 Origin · 项目 ${esc(info.project || '未命名')}${info.notes.map(n => '<br>' + esc(n)).join('')}</p>`;
+      online(true); layers(); onChange();
+    },
+  };
+  function offline(e) {
+    info = null;
+    el.ograph.innerHTML = '<option value="">当前窗口</option>';
+    st.innerHTML = e.offline ? BRIDGE_HELP : `<p class="warn">${esc(e.message)}</p>`;
+    online(false); layers(); onChange();
+  }
+  el.ograph.addEventListener('change', () => { layers(); onChange(); });
+  el.olayer.addEventListener('change', () => onChange());
+  el.oall.addEventListener('change', () => onChange());
+  form.querySelector('[data-oload]').addEventListener('click', () => api.load());
+  online(false);
+  return api;
+}
+
+// 格式预设 is stored in the same JSON layout as origin_colormap_gui.py, so its preset files load here too
+const PRESET_LS = 'datapro-origin-preset';
+const UNIT_USERS = ['layer.left', 'layer.top', 'layer.width', 'layer.height'];
+function originSheet() {
+  const body = `<div data-ostate></div>${ORIGIN_TARGET}
+    <div data-online style="margin-top:12px">
+    <button class="btn" type="button" data-act="grad" style="margin-bottom:12px">渐变上色…</button>
+    <details><summary>格式预设</summary>
+      <p class="note">先选格式满意的图，点“读取”；再切到目标图，点“应用”。表格会留在这个浏览器里，换项目也不会丢。</p>
+      <div class="inline"><button class="btn small" type="button" data-act="pread">读取当前图</button><button class="btn small primary" type="button" data-act="pwrite">应用到目标图</button>
+        <button class="btn small" type="button" data-act="psave">存成文件</button><button class="btn small" type="button" data-act="pload">载入</button><input type="file" data-pfile accept=".json" hidden></div>
+      <label class="chkline"><input type="checkbox" name="pall">应用到所有 Graph（各图的第 1 层）</label>
+      <label class="chkline"><input type="checkbox" name="pfix">按当前屏幕校正，让“复制页面”粘进 PPT 的大小跨电脑一致（会改变页面物理尺寸）</label>
+      <div class="note" data-psrc></div><div data-props></div></details>
+    <details><summary>等尺寸导出</summary>
+      <p class="note">固定用整页模式，图片大小只由页面决定，和图里画了什么无关。</p>
+      <label class="note">输出目录<input type="text" name="xdir" autocomplete="off" style="box-sizing:border-box;width:100%"></label>
+      <div class="grid2" style="margin:8px 0"><label>格式<select name="xtype">${['png', 'tif', 'jpg', 'emf', 'pdf', 'eps'].map(t => `<option>${t}</option>`).join('')}</select></label>
+        <label>宽度（像素，0 = 页面原始尺寸）<input type="number" name="xwidth" min="0" max="20000" value="1600"></label></div>
+      <div class="inline"><button class="btn small" type="button" data-act="xone">导出当前图</button><button class="btn small" type="button" data-act="xall">导出所有图</button></div></details>
+    <details><summary>尺寸和字号检查</summary>
+      <button class="btn small" type="button" data-act="inspect">检查</button><div data-inspect></div></details>
+    <div class="note" data-oresult role="status" style="white-space:pre-wrap"></div></div>`;
+  return sheet('Origin', '', body, [{ label: '关闭', value: null }], (scrim, close) => {
+    const form = scrim.querySelector('form'), q = s => form.querySelector(s), el = form.elements;
+    form.onsubmit = e => e.preventDefault();
+    let preset = lsGet(PRESET_LS) || { source: '', screen_px_per_mm: null, props: {} };
+    const rowsOf = () => [...form.querySelectorAll('[data-prop]')];
+    const collect = () => {
+      preset.props = Object.fromEntries(rowsOf().map(e => [e.dataset.prop, { on: e.querySelector('[type=checkbox]').checked ? 1 : 0, value: e.querySelector('[type=text]').value.trim() }]));
+      lsSet(PRESET_LS, preset);
+    };
+    const renderProps = () => {
+      let group = '';
+      q('[data-props]').innerHTML = target.info().props.map(([prop, label, grp, on]) => {
+        const rec = preset.props[prop] || { on, value: '' };
+        const head = grp === group ? '' : `<h4 style="margin:10px 0 2px;font-size:13px">${esc(group = grp)}</h4>`;
+        return `${head}<div class="proprow" data-prop="${esc(prop)}"><input type="checkbox" aria-label="套用 ${esc(label)}"${Number(rec.on) ? ' checked' : ''}><span>${esc(label)}<small>${esc(prop)}</small></span><input type="text" inputmode="decimal" aria-label="${esc(label)}" value="${esc(rec.value)}"></div>`;
+      }).join('');
+      q('[data-psrc]').textContent = preset.source ? `预设来自 ${preset.source}` : '预设还是空的';
+    };
+    const result = (msg, err) => { const e = q('[data-oresult]'); e.textContent = msg; e.classList.toggle('warn', !!err); log(msg.split('\n')[0], !!err); };
+    const notes = o => o.notes.map(n => '\n' + n).join('');
+    const target = originTarget(form, () => {
+      if (!target.loaded()) return;
+      if (!el.xdir.value) el.xdir.value = target.info().home;
+      if (!rowsOf().length) renderProps();
+    });
+    const need = () => { const t = target.get(); if (!t.graph) throw new Error('Origin 里没有 Graph 窗口'); return t; };
+    const doExport = async graphs => {
+      result('正在导出…');
+      const o = await target.call('export', { graphs, dir: el.xdir.value, type: el.xtype.value, width: Number(el.xwidth.value) });
+      result(`导出了 ${o.done.length} / ${graphs.length} 张到 ${o.dir}${o.bad.length ? `\n失败：${o.bad.join('、')}` : ''}${notes(o)}`, o.bad.length > 0);
+    };
+    const act = {
+      grad: () => { close(null); gradDialog(true); },
+      pread: async () => {
+        const t = need(), o = await target.call('preset_read', { graph: t.graph, layer: t.layer });
+        collect();
+        const defaults = Object.fromEntries(target.info().props.map(p => [p[0], p[3]]));
+        let miss = 0;
+        for (const [prop, v] of Object.entries(o.values)) {
+          const old = preset.props[prop];
+          if (v === null) miss++;
+          // an unreadable property is switched off; one that was empty before starts from its default
+          preset.props[prop] = { on: v === null ? 0 : old && old.value !== '' ? old.on : Number(defaults[prop]), value: v === null ? '' : String(Number(v.toPrecision(8))) };
+        }
+        preset.source = `${t.graph} 图层 ${t.layer}`; preset.screen_px_per_mm = o.px_per_mm;
+        lsSet(PRESET_LS, preset); renderProps();
+        result(`已读取 ${preset.source} 的格式${miss ? `，${miss} 项读不到，已取消勾选` : ''}${notes(o)}`);
+      },
+      pwrite: async () => {
+        collect();
+        const values = {};
+        for (const [prop, rec] of Object.entries(preset.props)) {
+          if (!Number(rec.on) || rec.value === '') continue;
+          const v = DP.toNum(rec.value);
+          if (!Number.isFinite(v)) throw new Error(`${prop} 的值不是数字`);
+          values[prop] = v;
+        }
+        // the same number means another size in another unit, so the unit always travels with the geometry
+        if (UNIT_USERS.some(p => p in values) && !('layer.unit' in values)) {
+          const u = DP.toNum((preset.props['layer.unit'] || {}).value);
+          if (!Number.isFinite(u)) throw new Error('图层位置要和“图层单位”一起套用，请先重新读取一次');
+          values['layer.unit'] = u;
+        }
+        if (!Object.keys(values).length) throw new Error('没有勾选任何设定项，或者值是空的');
+        if (el.pfix.checked && !preset.screen_px_per_mm) throw new Error('这份预设没有记录屏幕参数，不能校正');
+        const t = need(), all = el.pall.checked;
+        const targets = all ? target.info().graphs.map(g => [g.name, 1]) : t.counts.map(c => [t.graph, c[0]]);
+        if (all && !await confirmSheet(`改 ${targets.length} 个 Graph 的格式？`, '格式写入后不能在这里撤销，建议先在 Origin 里存盘。', '应用')) return;
+        result('正在写入 Origin…');
+        const o = await target.call('preset_write', { targets, values, px_per_mm: el.pfix.checked ? preset.screen_px_per_mm : null });
+        const bad = o.results.filter(x => x.bad.length);
+        result((bad.length ? bad.map(x => `${x.graph} 图层 ${x.layer}：${x.bad.length} 项没写进去（${x.bad.slice(0, 5).map(b => `${b.prop} 目标 ${b.want}，读回 ${b.got}`).join('；')}）`).join('\n')
+          : `${targets.length} 个图层，每个 ${Object.keys(values).length} 项，读回核对一致`) + notes(o), bad.length > 0);
+      },
+      psave: async () => { collect(); await saveFile(`origin_preset_${stamp()}.json`, JSON.stringify(preset, null, 2)); },
+      pload: () => q('[data-pfile]').click(),
+      xone: () => doExport([need().graph]),
+      xall: () => { need(); return doExport(target.info().graphs.map(g => g.name)); },
+      inspect: async () => {
+        const t = need(), o = await target.call('inspect', { graph: t.graph, layer: t.layer });
+        const size = p => p.mm.map(x => x.toFixed(1)).join(' × ');
+        const odd = o.pages.filter(p => size(p) !== size(o.pages[0]));
+        q('[data-inspect]').innerHTML = `<div class="list" style="margin-top:8px">${o.pages.map(p => `<div>${esc(p.graph)}：${size(p)} mm（${p.w}×${p.h}，${p.dpi} DPI）</div>`).join('')}</div>
+          <p class="note">${odd.length ? `${odd.map(p => esc(p.graph)).join('、')} 和 ${esc(o.pages[0].graph)} 的页面大小不同，复制页面粘出来会不一样大。把预设里页面尺寸那四项套用过去就能统一。` : '所有图的页面大小一致，复制页面粘出来应当一样大。'}</p>
+          <div class="list">${o.texts.map(x => `<div>${esc(x.label)}：${x.size === null ? '–' : Number(x.size.toPrecision(5))}　${esc(x.text)}</div>`).join('')}</div>
+          <p class="note">如果标题实际显示的大小和这里不同，说明文字里单独设过字号：在 Origin 里双击标题、全选、重设一次字号，之后预设才管用。</p>`;
+      },
+    };
+    q('[data-pfile]').onchange = async e => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const d = JSON.parse(await file.text());
+        if (!d || typeof d.props !== 'object' || !d.props) throw new Error('不是格式预设文件');
+        preset = { source: d.source || file.name, screen_px_per_mm: d.screen_px_per_mm || null, props: d.props };
+        lsSet(PRESET_LS, preset); renderProps();
+      } catch (err) { toast('载入失败：' + err.message); }
+    };
+    q('[data-props]').addEventListener('change', collect);
+    form.addEventListener('click', async e => {
+      const b = e.target.closest('[data-act]');
+      if (!b) return;
+      b.disabled = true;
+      try { await act[b.dataset.act](); } catch (err) { result(err.message, true); toast(err.message); }
+      b.disabled = false;
+    });
+    target.load();
+  });
+}
+$('#btnOrigin').onclick = originSheet;
+
 // ------------------------------------------------------------------ 渐变上色 (port of origin_colormap_gui.py)
-// Colours the curves drawn here. A web page has no COM access to Origin, so for Origin it writes the LabTalk instead.
+// Colours the curves drawn here, or those of an Origin graph through the helper (or as LabTalk to paste).
 const GRAD_DEFAULTS = { cmap: 'viridis', rev: false, lo: 0.05, hi: 0.95, src: 'even', manual: '', col: '', agg: 'mean', norm: 'linear',
-  graph: '', layer: 1, line: true, fill: true, width: '', style: '', size: '', shape: '', cbDir: 'v', cbMode: 'smooth', cbW: 120, cbH: 900 };
+  line: true, fill: true, width: '', style: '', size: '', shape: '', cbDir: 'v', cbMode: 'smooth', cbW: 120, cbH: 900 };
 const AGGS = [['mean', '平均值'], ['median', '中位数'], ['max', '最大值'], ['min', '最小值'], ['first', '第一个点']];
 const NO_VALUE = [153, 153, 153];     // curves without a mapping value are drawn grey
 let gradLast = null;                  // last applied settings, kept when the gradient is switched off
@@ -4104,7 +4318,7 @@ async function firstNumericColumn(file) {
   throw new Error('文件里没有数值列');
 }
 
-async function gradDialog() {
+async function gradDialog(toOrigin = false) {
   const files = drawnFiles(), cols = columnsOf(files);
   const S = { ...GRAD_DEFAULTS, ...(state.grad || gradLast || {}) };
   if (!cols.includes(S.col)) S.col = cols[0] || '';
@@ -4123,19 +4337,22 @@ async function gradDialog() {
       ${radios('src', [['even', '按曲线顺序等间距'], ...(cols.length ? [['column', '从每个文件的某一列提取']] : []), ['manual', '手动填写，或从文件读取']], S.src)}
       <div class="grid2" data-src="column">${select('col', '列', cols.map(c => [c, c]))}${select('agg', '取值方式', AGGS)}</div>
       <div data-src="manual"><textarea name="manual" aria-label="映射值" placeholder="例如 4, 10, 50, 100, 200">${esc(S.manual)}</textarea>
-        <button class="btn small" type="button" data-act="read">从文件读取…</button><input type="file" data-file accept=".txt,.csv,.dat,.xlsx,.xls" hidden></div>
+        <button class="btn small" type="button" data-act="read">从文件读取…</button><input type="file" data-file accept=".txt,.csv,.dat,.xlsx,.xls" hidden>
+        <div class="inline" data-online style="margin-top:8px"><input type="text" name="spec" value="[Book1]Sheet1!A" aria-label="Origin 列地址" autocomplete="off"><button class="btn small" type="button" data-act="ocol">从 Origin 的列读取</button></div></div>
       <div class="grid2" data-norm>${select('norm', '归一化', [['linear', '线性'], ['log', '对数'], ['rank', '按排名等间距']])}</div></fieldset>
-    <details><summary>用到 Origin（LabTalk）</summary>
-      <p class="note">网页不能直接控制 Origin：复制下面的脚本，粘进 Origin 的 Script Window，全选后回车执行。第 i 种颜色给图层里的第 i 条曲线。曲线若是成组的（Group），先在 Plot Details 里取消，否则颜色会被组设置盖掉。</p>
-      <div class="grid2">${input('graph', 'Graph 窗口短名（留空 = 当前窗口）', 'placeholder="Graph1"')}
-        <label>图层<input type="number" name="layer" min="1" step="1" value="${esc(S.layer)}"></label>
-        <label>曲线数<input type="number" name="count" min="1" max="2000" step="1" value="${files.length || 10}"></label><span></span></div>
+    <details data-origin${toOrigin ? ' open' : ''}><summary>给 Origin 里的图上色</summary>
+      <div data-ostate></div>${ORIGIN_TARGET}
+      <label class="note" style="display:block;margin:6px 0">曲线数 <input type="number" name="count" min="1" max="2000" step="1" value="${files.length || 10}" style="width:6em"></label>
       ${check('line', '线 / 符号边框色')}${check('fill', '符号填充色')}
       <div class="grid2" style="margin-bottom:10px">${input('width', '线宽 pt（留空不改）', 'inputmode="decimal"')}
         ${select('style', '线型', [['', '不改'], [0, '实线'], [1, '虚线'], [2, '点线'], [3, '点划线'], [4, '双点划线'], [5, '短虚线'], [6, '短点线'], [7, '短点划线']])}
         ${input('size', '符号大小（留空不改）', 'inputmode="decimal"')}
         ${select('shape', '符号形状', [['', '不改'], [0, '无'], [1, '方'], [2, '圆'], [3, '上三角'], [4, '下三角'], [5, '菱形'], [6, '十字 +'], [7, '叉 ×'], [8, '星 *']])}</div>
-      <button class="btn small" type="button" data-act="labtalk">复制 LabTalk</button></details>
+      <div class="inline"><button class="btn small primary" type="button" data-act="oapply" data-online>应用到 Origin</button>
+        <button class="btn small" type="button" data-act="oundo" data-online>撤销上一次</button>
+        <button class="btn small" type="button" data-act="labtalk">复制 LabTalk</button></div>
+      <div class="note" data-oresult role="status" style="margin-top:8px;white-space:pre-wrap"></div>
+      <p class="note">第 i 种颜色给图层里的第 i 条曲线。用“复制 LabTalk”时，粘进 Origin 的 Script Window，全选后回车执行。</p></details>
     <details><summary>色条图片</summary>
       <div class="grid2" style="margin-bottom:10px">${select('cbDir', '方向', [['v', '竖向'], ['h', '横向']])}${select('cbMode', '模式', [['smooth', '连续渐变'], ['steps', '按曲线分段']])}
         <label>宽（像素）<input type="number" name="cbW" min="1" max="8000" value="${esc(S.cbW)}"></label><label>高（像素）<input type="number" name="cbH" min="1" max="8000" value="${esc(S.cbH)}"></label></div>
@@ -4144,12 +4361,12 @@ async function gradDialog() {
   const read = form => {
     const v = n => form.elements[n].value, c = n => form.elements[n].checked, num = n => Number(v(n));
     return { cmap: v('cmap'), rev: c('rev'), lo: num('lo'), hi: num('hi'), src: v('src'), manual: v('manual'), col: v('col'), agg: v('agg'),
-      norm: v('norm'), graph: v('graph').trim(), layer: num('layer'), line: c('line'), fill: c('fill'), width: v('width').trim(), style: v('style'),
+      norm: v('norm'), line: c('line'), fill: c('fill'), width: v('width').trim(), style: v('style'),
       size: v('size').trim(), shape: v('shape'), cbDir: v('cbDir'), cbMode: v('cbMode'), cbW: num('cbW'), cbH: num('cbH') };
   };
   const r = await sheet('渐变上色', files.length ? `当前图里的 ${files.length} 条曲线` : '当前没有画曲线，也可以只用来生成 Origin 脚本或色条', body,
     [{ label: '取消', value: null }, ...(state.grad ? [{ label: '恢复默认配色', value: 'off' }] : []),
-      { label: '应用', value: 'ok', primary: true }],
+      { label: '应用到 DataPro', value: 'ok', primary: true }],
     scrim => {
       const form = scrim.querySelector('form'), q = s => form.querySelector(s);
       // 曲线数 only matters for Origin; the preview follows it so what is shown is what gets copied
@@ -4177,21 +4394,50 @@ async function gradDialog() {
         try { form.elements.manual.value = (await firstNumericColumn(file)).join(', '); sync(); }
         catch (e) { toast('读取失败：' + e.message); }
       };
+      const styleOpts = g => {
+        const opt = (s, name) => {
+          if (s === '') return null;
+          const x = DP.toNum(s);
+          if (!(Number.isFinite(x) && x >= 0)) throw new Error(`${name}要填数字`);
+          return x;
+        };
+        return { line: g.line, fill: g.fill, width: opt(g.width, '线宽'), style: opt(g.style, '线型'), size: opt(g.size, '符号大小'), shape: opt(g.shape, '符号形状') };
+      };
+      // once a graph is chosen the preview shows its curves
+      const target = originTarget(form, () => {
+        const t = target.get();
+        form.elements.count.value = t.counts.length ? Math.max(1, ...t.counts.map(c => c[1])) : files.length || 10;
+        form.elements.count.disabled = !!t.graph;
+        sync();
+      });
+      const result = (msg, err) => { const e = q('[data-oresult]'); e.textContent = msg; e.classList.toggle('warn', !!err); log(msg, !!err); };
       const act = {
+        oapply: async () => {
+          const g = read(form), t = target.get(), layers = {};
+          for (const [k, n] of t.counts) if (n) layers[k] = gradColors(g, files, n).rgb;
+          if (!Object.keys(layers).length) throw new Error('这个图层里没有曲线');
+          result('正在写入 Origin…');
+          const o = await target.call('color', { graph: t.graph, layers, ...styleOpts(g) }).catch(e => { result(e.message, true); throw e; });
+          const extra = o.notes.map(n => '\n' + n).join('');
+          if (o.bad.length) result(`${o.bad.length} 条曲线的颜色没写进去：${o.bad.slice(0, 6).join('、')}。多半是曲线成组了（Group），在 Plot Details 里取消成组再试${extra}`, true);
+          else if (!o.ok) result('Origin 报告脚本执行失败，请看图上的结果' + extra, true);
+          else result(`${t.graph}：已给 ${o.curves} 条曲线写入${o.checked ? '，读回核对一致' : ''}${extra}`);
+          gradLast = g; save();
+        },
+        oundo: async () => {
+          const o = await target.call('undo');
+          result(o.ok ? `已撤销 ${o.graph} 的上一次上色，还能再撤销 ${o.undo} 次` : '撤销时 Origin 报告执行失败', !o.ok);
+        },
+        ocol: async () => {
+          const o = await target.call('column', { spec: form.elements.spec.value, n: count() });
+          form.elements.manual.value = o.values.join(', '); sync();
+        },
         read: () => fileInput.click(),
         labtalk: () => {
-          const g = read(form), opt = (s, name, min) => {
-            if (s === '') return null;
-            const x = DP.toNum(s);
-            if (!(Number.isFinite(x) && x >= min)) throw new Error(`${name}要填数字`);
-            return x;
-          };
-          // the name goes into a script, so only what Origin allows in a window short name
-          if (g.graph && !/^[A-Za-z][A-Za-z0-9]*$/.test(g.graph)) throw new Error('Graph 要填窗口短名，例如 Graph1');
-          if (!(Number.isInteger(g.layer) && g.layer >= 1)) throw new Error('图层要填正整数');
+          const g = read(form);
           const c = colors(g);
-          const text = DP.gradientLabTalk(c.rgb, { graph: g.graph, layer: g.layer, line: g.line, fill: g.fill,
-            width: opt(g.width, '线宽', 0), style: opt(g.style, '线型', 0), size: opt(g.size, '符号大小', 0), shape: opt(g.shape, '符号形状', 0) });
+          const t = target.get();
+          const text = DP.gradientLabTalk(c.rgb, { graph: t.graph, layer: t.layer, ...styleOpts(g) });
           return copyText('复制 LabTalk', text, `已复制 ${c.rgb.length} 条曲线的 LabTalk`);
         },
         cbcopy: async () => {
@@ -4206,9 +4452,15 @@ async function gradDialog() {
       form.addEventListener('click', async e => {
         const b = e.target.closest('[data-act]');
         if (!b) return;
+        b.disabled = true;
         try { await act[b.dataset.act](); } catch (err) { toast(err.message); }
+        b.disabled = false;
       });
       sync();
+      // ask the helper only when the section is opened: the browser may show a permission prompt
+      const od = q('[data-origin]');
+      od.addEventListener('toggle', () => { if (od.open && !target.loaded()) target.load(); });
+      if (toOrigin) { od.scrollIntoView({ block: 'start' }); }
     });
   if (!r) return;
   gradLast = read(r.form);
@@ -4219,7 +4471,7 @@ async function gradDialog() {
   } else log('已恢复默认配色');
   plot(); save();
 }
-$('#btnGrad').onclick = gradDialog;
+$('#btnGrad').onclick = () => gradDialog();
 
 // ------------------------------------------------------------------ autosave (this browser only)
 const DB = 'datapro-web', STORE = 'kv';
