@@ -28,10 +28,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = 4
+VERSION = 5
 PORT = 8765
 ALLOWED = {"https://2dising.github.io"}
-IDLE_RELEASE = 20       # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
+IDLE_RELEASE = 2        # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
 IDLE_EXIT = 3600        # 秒。后台运行时这么久没人用就退出，网页需要时会再唤起
 MAX_BODY = 64 * 1024 * 1024
 _SENTINEL = -987654321.0
@@ -485,6 +485,9 @@ class Origin:
         curves = a.get("curves")
         if not isinstance(curves, list) or not 0 < len(curves) <= 500:
             raise UserError("一次可以送 1 到 500 条曲线")
+        kind = {"lines": 200, "markers": 201, "lines+markers": 202}.get(a.get("style"))
+        if kind is None:
+            raise UserError("不认识的图形样式")
         xname, yname = label(a.get("xname")), label(a.get("yname"))
         data = []
         for c in curves:
@@ -523,7 +526,6 @@ class Origin:
                     raise UserError("数据写进工作簿 %s 后核对不一致（第 %d 列应为 %g，读到 %s），没有画图" % (book, col, want, got))
 
         # 一条一条加：一次加多条会成组（Group），组设置会盖掉每条曲线自己的颜色
-        kind = 202 if a.get("symbols") else 200         # 202 = 线+符号，200 = 线
         graph = None
         for i in range(len(data)):
             ogl = "[%s]1!" % graph if graph else "<new>"
@@ -687,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < n <= MAX_BODY:
                 raise ValueError
             req = json.loads(self.rfile.read(n).decode("utf-8"))
-            if req["op"] == "quit":         # 安装新版本时用来换下正在运行的旧版本
+            if req["op"] == "quit":         # 网页的“断开”，以及安装新版本时换下旧版本
                 self.reply(200, {"version": VERSION})
                 return JOBS.put(None)
             op = getattr(Origin, "op_" + req["op"])
