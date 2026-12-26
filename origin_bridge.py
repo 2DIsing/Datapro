@@ -28,7 +28,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = 5
+VERSION = 6
 PORT = 8765
 ALLOWED = {"https://2dising.github.io"}
 IDLE_RELEASE = 2        # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
@@ -577,17 +577,27 @@ class Origin:
             raise UserError("没有选目标 Graph")
         res = []
         for graph, layer in targets:
-            bad = []
-            for prop, val in vals.items():
-                self.execute("win -a %s; page.active = %d; %s = %.10g;" % (graph, layer, prop, val))
-                back = self.read_prop(graph, layer, prop)
-                # 页面像素和字号 Origin 会取整，其余按相对误差核对
-                tol = 0.51 if re.match(r"page\.|.*(\.pt|\.fsize)$", prop) else max(1e-6, abs(val) * 0.02)
-                if back is None or abs(back - val) > tol:
-                    bad.append({"prop": prop, "want": val, "got": back})
-            self.execute("win -a %s; doc -uw;" % graph)
-            res.append({"graph": graph, "layer": layer, "n": len(vals), "bad": bad})
+            # 写后面的项可能改掉前面的（例如改页面宽度会重置分辨率），所以全部写完再统一核对，不对就整套重写
+            for _ in range(3):
+                for prop, val in vals.items():
+                    self.execute("win -a %s; page.active = %d; %s = %.10g;" % (graph, layer, prop, val))
+                self.execute("win -a %s; doc -uw;" % graph)
+                bad = []
+                for prop, val in vals.items():
+                    back = self.read_prop(graph, layer, prop)
+                    # 页面像素和字号 Origin 会取整，其余按相对误差核对
+                    tol = 0.51 if re.match(r"page\.|.*(\.pt|\.fsize)$", prop) else max(1e-6, abs(val) * 0.02)
+                    if back is None or abs(back - val) > tol:
+                        bad.append({"prop": prop, "want": val, "got": back})
+                if not bad:
+                    break
+            res.append({"graph": graph, "layer": layer, "n": len(vals), "bad": bad, "mm": self._page_mm(graph)})
         return {"results": res}
+
+    def _page_mm(self, graph):
+        """页面物理尺寸（毫米）= 像素 / 分辨率；“复制页面”粘出来多大只由它决定。"""
+        w, h, rx, ry = (self.read_prop(graph, 1, p) for p in ("page.width", "page.height", "page.resX", "page.resY"))
+        return [w / rx * 25.4, h / ry * 25.4] if w and h and rx and ry else None
 
     def _screen_fix(self, vals, ref):
         """粘贴像素数 ∝ 页面物理尺寸 × 屏幕 px/mm，而页面物理尺寸 = width/resX，所以把 resX 同比例
@@ -598,7 +608,7 @@ class Origin:
             return
         k = cur / ref
         if abs(k - 1) < 1e-6:
-            self.notes.append("当前屏幕和预设来源相同，不用校正")
+            self.notes.append("屏幕校正：当前屏幕和预设来源相同，没有改动数值")
             return
         for p in ("page.resX", "page.resY"):
             if p in vals:
@@ -606,7 +616,8 @@ class Origin:
         for p in PT_SCALED_PROPS:
             if p in vals:
                 vals[p] /= k
-        self.notes.append("屏幕校正：页面分辨率 ×%.4f，字号和轴线 ÷%.4f" % (k, k))
+        self.notes.append("屏幕校正：预设来自另一种屏幕，页面分辨率 ×%.4f，字号和轴线 ÷%.4f。"
+                          "这样目标图会和没校正过的图不一样大；只在这台电脑上统一大小时，请取消勾选再应用" % (k, k))
         missing = [p for p in ("page.resX", "page.resY") + PT_SCALED_PROPS if p not in vals]
         if missing:
             self.notes.append("这些没勾选，不会跟着校正，比例会对不上：" + ", ".join(missing))
