@@ -28,12 +28,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = 3
+VERSION = 4
 PORT = 8765
 ALLOWED = {"https://2dising.github.io"}
 IDLE_RELEASE = 20       # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
 IDLE_EXIT = 3600        # 秒。后台运行时这么久没人用就退出，网页需要时会再唤起
-MAX_BODY = 4 * 1024 * 1024
+MAX_BODY = 64 * 1024 * 1024
 _SENTINEL = -987654321.0
 
 # Origin 进程没了以后，COM 调用会抛这些错
@@ -160,6 +160,14 @@ def graph_name(v):
     if not isinstance(v, str) or not re.fullmatch(r"[A-Za-z]\w*", v, re.A):
         raise UserError("Graph 窗口名无效：%r" % (v,))
     return v
+
+
+def label(v):
+    """写进列标签的文字：引号会截断字符串，% 和 $ 会触发替换，反斜杠会转义，都换成看着一样的全角字符。"""
+    if not isinstance(v, str):
+        raise UserError("标签不是文字")
+    v = v.translate(str.maketrans({'"': "＂", "%": "％", "$": "＄", "\\": "＼", ";": "；"}))
+    return re.sub(r"[\x00-\x1f]+", " ", v)[:200]
 
 
 def column_spec(v):
@@ -373,10 +381,7 @@ class Origin:
     def op_status(self, a):
         self.execute("_pn$ = %G;")
         project = self.ltstr("_pn$")
-        try:
-            active = str(self.app.ActivePage.Name)
-        except Exception:
-            active = ""
+        active = self._active()
         return {"project": project, "active": active, "graphs": self.graphs(), "undo": len(self.undo_stack),
                 "props": [[prop, label, group, on] for prop, label, group, _, on in FORMAT_PROPS],
                 "home": os.path.join(os.path.expanduser("~"), "Desktop")}
@@ -474,6 +479,82 @@ class Origin:
         ok = self._write_plots(graph, items)
         self.undo_stack.pop()
         return {"ok": ok, "graph": graph, "undo": len(self.undo_stack)}
+
+    def op_plot(self, a):
+        """curves: [{name, x: [...], y: [...], color: [r,g,b]}]。每条曲线占一对 X/Y 列，画进一张新图。"""
+        curves = a.get("curves")
+        if not isinstance(curves, list) or not 0 < len(curves) <= 500:
+            raise UserError("一次可以送 1 到 500 条曲线")
+        xname, yname = label(a.get("xname")), label(a.get("yname"))
+        data = []
+        for c in curves:
+            xs, ys = c["x"], c["y"]
+            if len(xs) != len(ys) or not xs:
+                raise UserError("“%s”没有可以画的点" % c.get("name"))
+            data.append((label(c["name"]), tuple((float(number(x, "X")), float(number(y, "Y"))) for x, y in zip(xs, ys)),
+                         [integer(v, "颜色", 0, 255) for v in c["color"]]))
+        try:
+            book = graph_name(str(self.app.CreatePage(2, "DataPro", "origin")))
+        except UserError:
+            raise UserError("Origin 没能新建工作簿")
+        except Exception as e:
+            self._failed(e)
+            raise UserError("Origin 没能新建工作簿：%s" % e)
+
+        self.execute("win -a %s; wks.ncols = %d;" % (book, 2 * len(data)))
+        for i, (name, rows, _) in enumerate(data):
+            cx, cy = 2 * i + 1, 2 * i + 2
+            try:
+                self.app.PutWorksheet(book, rows, 0, 2 * i)
+            except Exception as e:
+                self._failed(e)
+                raise UserError("数据写不进工作簿 %s：%s" % (book, e))
+            self.execute("win -a %s; wks.col%d.type = 4; wks.col%d.type = 1;" % (book, cx, cy))      # 4 = X, 1 = Y
+            for col, long_name in ((cx, xname), (cy, yname)):
+                self.execute('wks.col%d.lname$ = "%s";' % (col, long_name))
+                self.execute('wks.col%d.comment$ = "%s";' % (col, name))
+            # 读回最后一行：能发现数据没写进去或者行列反了
+            for col, want in ((cx, rows[-1][0]), (cy, rows[-1][1])):
+                self.execute("range _rv = [%s]1!%d;" % (book, col))
+                got = self.read_expr("_pv = _rv[%d];" % len(rows))
+                if got is None and abs(want) < 1e-290:
+                    continue
+                if got is None or abs(got - want) > abs(want) * 1e-4 + 1e-290:
+                    raise UserError("数据写进工作簿 %s 后核对不一致（第 %d 列应为 %g，读到 %s），没有画图" % (book, col, want, got))
+
+        # 一条一条加：一次加多条会成组（Group），组设置会盖掉每条曲线自己的颜色
+        kind = 202 if a.get("symbols") else 200         # 202 = 线+符号，200 = 线
+        graph = None
+        for i in range(len(data)):
+            ogl = "[%s]1!" % graph if graph else "<new>"
+            self.execute("win -a %s;" % book)
+            ok = self.execute("plotxy iy:=[%s]1!(%d,%d) plot:=%d ogl:=%s;" % (book, 2 * i + 1, 2 * i + 2, kind, ogl))
+            if not graph:
+                name = self._active()
+                if not ok or name == book:
+                    raise UserError("数据已经在工作簿 %s 里，但 Origin 没能画出图" % book)
+                graph = graph_name(name)
+        names = self.plot_names(graph, 1)
+        if len(names) == len(data):
+            items = []
+            for nm, (_, _, (r, g, b)) in zip(names, data):
+                color = 0x1000000 + r + (g << 8) + (b << 16)
+                items += [(1, nm, "-c", color), (1, nm, "-cf", color)]
+            self._write_plots(graph, items)
+        else:
+            self.notes.append("图里有 %d 条曲线，应该是 %d 条，没有上色" % (len(names), len(data)))
+        self.execute("win -a %s; page.active = 1; layer.x.type = %d; layer.y.type = %d; layer -a;"
+                     % (graph, 2 if a.get("xlog") else 1, 2 if a.get("ylog") else 1))
+        self.execute("legendupdate mode:=comment;")      # 图例用列注释，也就是文件名
+        self.execute("doc -uw;")
+        return {"book": book, "graph": graph, "curves": len(names)}
+
+    def _active(self):
+        try:
+            return str(self.app.ActivePage.Name)
+        except Exception as e:
+            self._failed(e)
+            return ""
 
     def op_preset_read(self, a):
         graph, layer = graph_name(a.get("graph")), integer(a.get("layer"), "图层", 1, 1000)

@@ -233,6 +233,7 @@ select.col { width: 150px; }
           <button class="btn" id="btnMerge" type="button">合并 sweep</button>
           <button class="btn" id="btnReset" type="button">还原数据</button>
           <button class="btn" id="btnCopy" type="button">复制 X/Y</button>
+          <button class="btn" id="btnToOrigin" type="button" title="把当前画着的曲线送进 Origin：新建工作簿并画成一张图">送到 Origin</button>
           <button class="btn" id="btnRenameCol" type="button">改列名</button>
           <button class="btn" id="btnMap" type="button">2D mapping</button>
         </div>
@@ -2334,10 +2335,12 @@ function openMapView(M, s) {
 // The page cannot reach COM, so origin_bridge.py runs next to Origin and listens on this computer only.
 const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1;
 async function originCall(op, args = {}) {
-  let res;
+  let res, resp;
   try {
-    res = await (await fetch(BRIDGE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...args, op }) })).json();
+    resp = await fetch(BRIDGE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...args, op }) });
+    res = await resp.json();
   } catch (e) { throw Object.assign(new Error('连不上 Origin 助手'), { offline: true }); }
+  if (resp.status === 400) throw new Error('Origin 助手版本太旧：重新下载 origin_bridge.py，双击再装一次');
   if (res.error) throw Object.assign(new Error(res.error), { noOrigin: !!res.no_origin });
   if (!(res.version >= BRIDGE_VERSION)) throw new Error('Origin 助手版本太旧，请重新下载');
   return res;
@@ -2438,13 +2441,51 @@ function originTarget(form, onChange = () => {}) {
   return api;
 }
 
+// What is drawn here, as Origin should draw it: same curves, |X| / |Y|, log axes, markers and colours
+function curvesForOrigin() {
+  const files = drawnFiles(), { x, y } = state;
+  if (!files.length) throw new Error('先选文件，把曲线画出来');
+  const absX = $('#optAbsX').checked, absY = $('#optAbsY').checked;
+  const all = selectedFiles(), grad = state.grad && gradColors(state.grad, files).rgb;
+  const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const curves = [], empty = [];
+  files.forEach((f, k) => {
+    const t = fm.current(f), xs = [], ys = [];
+    for (let i = 0; i < DP.nrows(t); i++) {
+      const a = DP.toNum(t.data[x][i]), b = DP.toNum(t.data[y][i]);
+      if (Number.isFinite(a) && Number.isFinite(b)) { xs.push(absX ? Math.abs(a) : a); ys.push(absY ? Math.abs(b) : b); }
+    }
+    if (xs.length) curves.push({ name: f, x: xs, y: ys, color: grad ? grad[k] : hex(TAB10[all.indexOf(f) % 10]) });
+    else empty.push(f);
+  });
+  if (!curves.length) throw new Error('这些曲线里没有数值点');
+  return { empty, args: { curves, xname: absX ? `|${x}|` : x, yname: absY ? `|${y}|` : y, symbols: $('#optMarkers').checked,
+    xlog: $('#scaleX').value === 'log', ylog: $('#scaleY').value === 'log' } };
+}
+async function sendToOrigin(call = originCall) {
+  const { args, empty } = curvesForOrigin();
+  const o = await call('plot', args);
+  return `已在 Origin 里画出 ${o.curves} 条曲线：图 ${o.graph}，数据在工作簿 ${o.book}${empty.length ? `。没有数值点，跳过了：${empty.join('、')}` : ''}${o.notes.map(n => '\n' + n).join('')}`;
+}
+$('#btnToOrigin').onclick = async () => {
+  if (inFrame) { toast('送到 Origin 只能在独立网页版里用'); return; }
+  try {
+    const msg = await withBusy('正在送到 Origin…', () => sendToOrigin());
+    log(msg); toast(msg.split('。')[0]);
+  } catch (e) {
+    // not connected yet: the Origin window starts the helper or Origin, and has the same button
+    if (e.offline || e.noOrigin) { originSheet(); return; }
+    log(e.message, true); toast(e.message);
+  }
+};
+
 // 格式预设 is stored in the same JSON layout as origin_colormap_gui.py, so its preset files load here too
 const PRESET_LS = 'datapro-origin-preset';
 const UNIT_USERS = ['layer.left', 'layer.top', 'layer.width', 'layer.height'];
 function originSheet() {
   const body = `<div data-ostate></div>${ORIGIN_TARGET}
     <div data-online style="margin-top:12px">
-    <button class="btn" type="button" data-act="grad" style="margin-bottom:12px">渐变上色…</button>
+    <div class="inline" style="margin-bottom:12px"><button class="btn primary" type="button" data-act="plot">把当前曲线送去画图</button><button class="btn" type="button" data-act="grad">给选中的图渐变上色…</button></div>
     <details><summary>格式预设</summary>
       <p class="note">先选格式满意的图，点“读取”；再切到目标图，点“应用”。表格会留在这个浏览器里，换项目也不会丢。</p>
       <div class="inline"><button class="btn small" type="button" data-act="pread">读取当前图</button><button class="btn small primary" type="button" data-act="pwrite">应用到目标图</button>
@@ -2494,6 +2535,12 @@ function originSheet() {
     };
     const act = {
       grad: () => { close(null); gradDialog(true); },
+      plot: async () => {
+        result('正在送到 Origin…');
+        const msg = await sendToOrigin(target.call);
+        await target.load();
+        result(msg);
+      },
       pread: async () => {
         const t = need(), o = await target.call('preset_read', { graph: t.graph, layer: t.layer });
         collect();
