@@ -233,6 +233,7 @@ select.col { width: 150px; }
           <button class="btn" id="btnMerge" type="button">合并 sweep</button>
           <button class="btn" id="btnReset" type="button">还原数据</button>
           <button class="btn" id="btnCopy" type="button">复制 X/Y</button>
+          <button class="btn" id="btnToOrigin" type="button" title="把当前画着的曲线送进 Origin：新建工作簿并画成一张图">送到 Origin</button>
           <button class="btn" id="btnRenameCol" type="button">改列名</button>
           <button class="btn" id="btnMap" type="button">2D mapping</button>
         </div>
@@ -2334,22 +2335,24 @@ function openMapView(M, s) {
 // The page cannot reach COM, so origin_bridge.py runs next to Origin and listens on this computer only.
 const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1;
 async function originCall(op, args = {}) {
-  let res;
+  let res, resp;
   try {
-    res = await (await fetch(BRIDGE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...args, op }) })).json();
+    resp = await fetch(BRIDGE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...args, op }) });
+    res = await resp.json();
   } catch (e) { throw Object.assign(new Error('连不上 Origin 助手'), { offline: true }); }
-  if (res.error) throw new Error(res.error);
+  if (resp.status === 400) throw new Error('Origin 助手版本太旧：重新下载 origin_bridge.py，双击再装一次');
+  if (res.error) throw Object.assign(new Error(res.error), { noOrigin: !!res.no_origin });
   if (!(res.version >= BRIDGE_VERSION)) throw new Error('Origin 助手版本太旧，请重新下载');
   return res;
 }
 const ORIGIN_LS = 'datapro-origin-installed';     // the helper has run here as an installed one, so its link works
 const BRIDGE_HELP = `<div class="note"><b>还没连上 Origin 助手</b>
-  <p style="margin:6px 0">装过了：<button class="btn small" type="button" data-olaunch>启动助手</button></p>
   <p style="margin:6px 0 0">第一次用，在装了 Origin 的 Windows 电脑上装一次：</p><ol>
   <li><a href="origin_bridge.py" download>下载 origin_bridge.py</a>（需要 <a href="https://www.python.org/downloads/" target="_blank" rel="noopener">Python</a>）</li>
   <li>双击它，等窗口里显示“装好了”</li>
   <li>回到这里点“重新读取”。浏览器问是否允许访问本地网络（或本机上的应用）时，选允许</li></ol>
-  <p style="margin:0">用 Chrome 或 Edge。以后点“Origin”会自动启动助手，不用再做这些。</p></div>`;
+  <p style="margin:0 0 6px">用 Chrome 或 Edge。以后点“Origin”会自动启动助手，不用再做这些。</p>
+  <button class="btn small" type="button" data-olaunch>这台电脑已经装过，启动助手</button></div>`;
 // registered by the helper's installer; opening it only starts the helper
 function launchBridge() {
   const a = document.createElement('a');
@@ -2397,7 +2400,7 @@ function originTarget(form, onChange = () => {}) {
         try { got = await originCall('status'); } catch (e) { err = e; }
         if (me !== run || !form.isConnected) return;       // a newer attempt took over, or the dialog was closed
         if (got) { info = got; break; }
-        if (!err.offline || !launch || (until && Date.now() > until)) { offline(err); return; }
+        if (!err.offline || !launch || (until && Date.now() > until)) { offline(err, until > 0); return; }
         if (!until) {
           until = Date.now() + 25e3;
           st.innerHTML = '<p class="note">正在启动 Origin 助手…浏览器问是否打开时，选打开，并勾上“始终允许”。</p>';
@@ -2414,20 +2417,67 @@ function originTarget(form, onChange = () => {}) {
       online(true); layers(); onChange();
     },
   };
-  function offline(e) {
+  function offline(e, tried) {
     info = null;
     el.ograph.innerHTML = '<option value="">当前窗口</option>';
-    st.innerHTML = e.offline ? BRIDGE_HELP : `<p class="warn">${esc(e.message)}</p>`;
+    st.innerHTML = e.offline ? (tried ? '<p class="warn">助手没有启动。如果浏览器什么都没问，多半是这台电脑还没装过，请按下面的步骤装一次。</p>' : '') + BRIDGE_HELP
+      : `<p class="warn">${esc(e.message)}</p>${e.noOrigin ? '<button class="btn small primary" type="button" data-oopen style="margin-bottom:8px">打开 Origin</button>' : ''}`;
     online(false); layers(); onChange();
   }
   el.ograph.addEventListener('change', () => { layers(); onChange(); });
   el.olayer.addEventListener('change', () => onChange());
   el.oall.addEventListener('change', () => onChange());
   form.querySelector('[data-oload]').addEventListener('click', () => api.load());
-  st.addEventListener('click', e => { if (e.target.closest('[data-olaunch]')) api.load(true); });
+  st.addEventListener('click', e => { if (e.target.closest('[data-olaunch]')) api.load(true); else if (e.target.closest('[data-oopen]')) openOrigin(); });
+  async function openOrigin() {
+    const me = ++run;
+    st.innerHTML = '<p class="note">正在打开 Origin，可能要半分钟左右…</p>';
+    let err;
+    try { if (!(await originCall('open')).ready) err = new Error('Origin 还没准备好，等它打开后点“重新读取”'); } catch (e) { err = e; }
+    if (me !== run || !form.isConnected) return;
+    if (err) offline(err); else api.load();
+  }
   online(false);
   return api;
 }
+
+// What is drawn here, as Origin should draw it: same curves, |X| / |Y|, log axes, markers and colours
+function curvesForOrigin() {
+  const files = drawnFiles(), { x, y } = state;
+  if (!files.length) throw new Error('先选文件，把曲线画出来');
+  const absX = $('#optAbsX').checked, absY = $('#optAbsY').checked;
+  const all = selectedFiles(), grad = state.grad && gradColors(state.grad, files).rgb;
+  const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const curves = [], empty = [];
+  files.forEach((f, k) => {
+    const t = fm.current(f), xs = [], ys = [];
+    for (let i = 0; i < DP.nrows(t); i++) {
+      const a = DP.toNum(t.data[x][i]), b = DP.toNum(t.data[y][i]);
+      if (Number.isFinite(a) && Number.isFinite(b)) { xs.push(absX ? Math.abs(a) : a); ys.push(absY ? Math.abs(b) : b); }
+    }
+    if (xs.length) curves.push({ name: f, x: xs, y: ys, color: grad ? grad[k] : hex(TAB10[all.indexOf(f) % 10]) });
+    else empty.push(f);
+  });
+  if (!curves.length) throw new Error('这些曲线里没有数值点');
+  return { empty, args: { curves, xname: absX ? `|${x}|` : x, yname: absY ? `|${y}|` : y, symbols: $('#optMarkers').checked,
+    xlog: $('#scaleX').value === 'log', ylog: $('#scaleY').value === 'log' } };
+}
+async function sendToOrigin(call = originCall) {
+  const { args, empty } = curvesForOrigin();
+  const o = await call('plot', args);
+  return `已在 Origin 里画出 ${o.curves} 条曲线：图 ${o.graph}，数据在工作簿 ${o.book}${empty.length ? `。没有数值点，跳过了：${empty.join('、')}` : ''}${o.notes.map(n => '\n' + n).join('')}`;
+}
+$('#btnToOrigin').onclick = async () => {
+  if (inFrame) { toast('送到 Origin 只能在独立网页版里用'); return; }
+  try {
+    const msg = await withBusy('正在送到 Origin…', () => sendToOrigin());
+    log(msg); toast(msg.split('。')[0]);
+  } catch (e) {
+    // not connected yet: the Origin window starts the helper or Origin, and has the same button
+    if (e.offline || e.noOrigin) { originSheet(); return; }
+    log(e.message, true); toast(e.message);
+  }
+};
 
 // 格式预设 is stored in the same JSON layout as origin_colormap_gui.py, so its preset files load here too
 const PRESET_LS = 'datapro-origin-preset';
@@ -2435,7 +2485,7 @@ const UNIT_USERS = ['layer.left', 'layer.top', 'layer.width', 'layer.height'];
 function originSheet() {
   const body = `<div data-ostate></div>${ORIGIN_TARGET}
     <div data-online style="margin-top:12px">
-    <button class="btn" type="button" data-act="grad" style="margin-bottom:12px">渐变上色…</button>
+    <div class="inline" style="margin-bottom:12px"><button class="btn primary" type="button" data-act="plot">把当前曲线送去画图</button><button class="btn" type="button" data-act="grad">给选中的图渐变上色…</button></div>
     <details><summary>格式预设</summary>
       <p class="note">先选格式满意的图，点“读取”；再切到目标图，点“应用”。表格会留在这个浏览器里，换项目也不会丢。</p>
       <div class="inline"><button class="btn small" type="button" data-act="pread">读取当前图</button><button class="btn small primary" type="button" data-act="pwrite">应用到目标图</button>
@@ -2485,6 +2535,12 @@ function originSheet() {
     };
     const act = {
       grad: () => { close(null); gradDialog(true); },
+      plot: async () => {
+        result('正在送到 Origin…');
+        const msg = await sendToOrigin(target.call);
+        await target.load();
+        result(msg);
+      },
       pread: async () => {
         const t = need(), o = await target.call('preset_read', { graph: t.graph, layer: t.layer });
         collect();

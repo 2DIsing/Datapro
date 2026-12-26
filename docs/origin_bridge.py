@@ -28,12 +28,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = 2
+VERSION = 4
 PORT = 8765
 ALLOWED = {"https://2dising.github.io"}
 IDLE_RELEASE = 20       # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
 IDLE_EXIT = 3600        # 秒。后台运行时这么久没人用就退出，网页需要时会再唤起
-MAX_BODY = 4 * 1024 * 1024
+MAX_BODY = 64 * 1024 * 1024
 _SENTINEL = -987654321.0
 
 # Origin 进程没了以后，COM 调用会抛这些错
@@ -43,6 +43,10 @@ _COM_GONE = ("RPC_E_DISCONNECTED", "RPC_S_SERVER_UNAVAILABLE", "-2147417848",
 
 class UserError(Exception):
     """要原样显示给用户的错误。"""
+
+
+class NoOrigin(UserError):
+    """Origin 没开；网页据此显示“打开 Origin”按钮。"""
 
 
 def _is_com_gone(e):
@@ -158,6 +162,14 @@ def graph_name(v):
     return v
 
 
+def label(v):
+    """写进列标签的文字：引号会截断字符串，% 和 $ 会触发替换，反斜杠会转义，都换成看着一样的全角字符。"""
+    if not isinstance(v, str):
+        raise UserError("标签不是文字")
+    v = v.translate(str.maketrans({'"': "＂", "%": "％", "$": "＄", "\\": "＼", ";": "；"}))
+    return re.sub(r"[\x00-\x1f]+", " ", v)[:200]
+
+
 def column_spec(v):
     v = v.strip() if isinstance(v, str) else ""
     if not re.fullmatch(r"\[\w+\][\w \-]+!\w+", v):
@@ -207,6 +219,39 @@ def dispatch():
     raise UserError("连不上 Origin：%s" % last)
 
 
+def origin_exe():
+    """从 COM 注册信息里找 Origin 程序的位置，这样打开的和之后连接的是同一个版本。"""
+    import winreg
+    for progid in ("Origin.ApplicationSI", "Origin.Application"):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, progid + "\\CLSID", 0, winreg.KEY_READ | view) as k:
+                    clsid = winreg.QueryValueEx(k, "")[0]
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "CLSID\\%s\\LocalServer32" % clsid, 0,
+                                    winreg.KEY_READ | view) as k:
+                    cmd = os.path.expandvars(winreg.QueryValueEx(k, "")[0])
+            except OSError:
+                continue
+            m = re.match(r'\s*"?(.+?\.exe)', cmd, re.I)
+            if m and os.path.isfile(m[1]):
+                return m[1]
+    raise UserError("找不到 Origin 的安装位置，请手动打开 Origin")
+
+
+def main_window_open(pid):
+    """这个进程有没有带标题栏的可见窗口（启动画面没有标题栏）。"""
+    import win32gui
+    import win32process
+    found = []
+
+    def check(hwnd, _):
+        if (win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+                and win32gui.GetWindowLong(hwnd, -16) & 0x00C00000 == 0x00C00000):     # GWL_STYLE, WS_CAPTION
+            found.append(hwnd)
+    win32gui.EnumWindows(check, None)
+    return bool(found)
+
+
 class Origin:
     """所有方法都只在主线程里调用（COM 对象不能跨线程用）。"""
 
@@ -221,7 +266,7 @@ class Origin:
             return
         n = running_instances()
         if n == 0:                      # 这时去连会凭空拉起一个空实例
-            raise UserError("没检测到运行中的 Origin，请先打开 Origin 和项目")
+            raise NoOrigin("Origin 还没打开")
         self.app = dispatch()
         if n > 1:
             self.notes.append("检测到 %d 个 Origin 进程，只能连到其中注册的那一个；要换实例，请只留想连的那个" % n)
@@ -313,13 +358,30 @@ class Origin:
     # ==================================================================
     #  网页能调用的操作
     # ==================================================================
+    def op_open(self, a):
+        """像双击图标那样启动 Origin。不能让 COM 去拉起：那样的实例在助手松手后会自己退出。"""
+        import subprocess
+        if running_instances() > 0:
+            return {"ready": True}
+        exe = origin_exe()
+        try:
+            proc = subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
+        except OSError as e:
+            raise UserError("Origin 打不开，请手动打开：%s" % e)
+        # 等主窗口出来再让网页去连：太早连，COM 会以为没有实例而再拉起一个
+        for _ in range(180):
+            time.sleep(0.5)
+            if main_window_open(proc.pid):
+                time.sleep(3)
+                return {"ready": True}
+        return {"ready": False}
+
+    op_open.standalone = True       # 不需要先连上 Origin
+
     def op_status(self, a):
         self.execute("_pn$ = %G;")
         project = self.ltstr("_pn$")
-        try:
-            active = str(self.app.ActivePage.Name)
-        except Exception:
-            active = ""
+        active = self._active()
         return {"project": project, "active": active, "graphs": self.graphs(), "undo": len(self.undo_stack),
                 "props": [[prop, label, group, on] for prop, label, group, _, on in FORMAT_PROPS],
                 "home": os.path.join(os.path.expanduser("~"), "Desktop")}
@@ -417,6 +479,82 @@ class Origin:
         ok = self._write_plots(graph, items)
         self.undo_stack.pop()
         return {"ok": ok, "graph": graph, "undo": len(self.undo_stack)}
+
+    def op_plot(self, a):
+        """curves: [{name, x: [...], y: [...], color: [r,g,b]}]。每条曲线占一对 X/Y 列，画进一张新图。"""
+        curves = a.get("curves")
+        if not isinstance(curves, list) or not 0 < len(curves) <= 500:
+            raise UserError("一次可以送 1 到 500 条曲线")
+        xname, yname = label(a.get("xname")), label(a.get("yname"))
+        data = []
+        for c in curves:
+            xs, ys = c["x"], c["y"]
+            if len(xs) != len(ys) or not xs:
+                raise UserError("“%s”没有可以画的点" % c.get("name"))
+            data.append((label(c["name"]), tuple((float(number(x, "X")), float(number(y, "Y"))) for x, y in zip(xs, ys)),
+                         [integer(v, "颜色", 0, 255) for v in c["color"]]))
+        try:
+            book = graph_name(str(self.app.CreatePage(2, "DataPro", "origin")))
+        except UserError:
+            raise UserError("Origin 没能新建工作簿")
+        except Exception as e:
+            self._failed(e)
+            raise UserError("Origin 没能新建工作簿：%s" % e)
+
+        self.execute("win -a %s; wks.ncols = %d;" % (book, 2 * len(data)))
+        for i, (name, rows, _) in enumerate(data):
+            cx, cy = 2 * i + 1, 2 * i + 2
+            try:
+                self.app.PutWorksheet(book, rows, 0, 2 * i)
+            except Exception as e:
+                self._failed(e)
+                raise UserError("数据写不进工作簿 %s：%s" % (book, e))
+            self.execute("win -a %s; wks.col%d.type = 4; wks.col%d.type = 1;" % (book, cx, cy))      # 4 = X, 1 = Y
+            for col, long_name in ((cx, xname), (cy, yname)):
+                self.execute('wks.col%d.lname$ = "%s";' % (col, long_name))
+                self.execute('wks.col%d.comment$ = "%s";' % (col, name))
+            # 读回最后一行：能发现数据没写进去或者行列反了
+            for col, want in ((cx, rows[-1][0]), (cy, rows[-1][1])):
+                self.execute("range _rv = [%s]1!%d;" % (book, col))
+                got = self.read_expr("_pv = _rv[%d];" % len(rows))
+                if got is None and abs(want) < 1e-290:
+                    continue
+                if got is None or abs(got - want) > abs(want) * 1e-4 + 1e-290:
+                    raise UserError("数据写进工作簿 %s 后核对不一致（第 %d 列应为 %g，读到 %s），没有画图" % (book, col, want, got))
+
+        # 一条一条加：一次加多条会成组（Group），组设置会盖掉每条曲线自己的颜色
+        kind = 202 if a.get("symbols") else 200         # 202 = 线+符号，200 = 线
+        graph = None
+        for i in range(len(data)):
+            ogl = "[%s]1!" % graph if graph else "<new>"
+            self.execute("win -a %s;" % book)
+            ok = self.execute("plotxy iy:=[%s]1!(%d,%d) plot:=%d ogl:=%s;" % (book, 2 * i + 1, 2 * i + 2, kind, ogl))
+            if not graph:
+                name = self._active()
+                if not ok or name == book:
+                    raise UserError("数据已经在工作簿 %s 里，但 Origin 没能画出图" % book)
+                graph = graph_name(name)
+        names = self.plot_names(graph, 1)
+        if len(names) == len(data):
+            items = []
+            for nm, (_, _, (r, g, b)) in zip(names, data):
+                color = 0x1000000 + r + (g << 8) + (b << 16)
+                items += [(1, nm, "-c", color), (1, nm, "-cf", color)]
+            self._write_plots(graph, items)
+        else:
+            self.notes.append("图里有 %d 条曲线，应该是 %d 条，没有上色" % (len(names), len(data)))
+        self.execute("win -a %s; page.active = 1; layer.x.type = %d; layer.y.type = %d; layer -a;"
+                     % (graph, 2 if a.get("xlog") else 1, 2 if a.get("ylog") else 1))
+        self.execute("legendupdate mode:=comment;")      # 图例用列注释，也就是文件名
+        self.execute("doc -uw;")
+        return {"book": book, "graph": graph, "curves": len(names)}
+
+    def _active(self):
+        try:
+            return str(self.app.ActivePage.Name)
+        except Exception as e:
+            self._failed(e)
+            return ""
 
     def op_preset_read(self, a):
         graph, layer = graph_name(a.get("graph")), integer(a.get("layer"), "图层", 1, 1000)
@@ -567,10 +705,11 @@ class Handler(BaseHTTPRequestHandler):
 def run_job(org, op, req):
     org.notes = []
     try:
-        org.connect()
+        if not getattr(op, "standalone", False):
+            org.connect()
         res = op(org, req)
     except UserError as e:
-        res = {"error": str(e)}
+        res = {"error": str(e), "no_origin": isinstance(e, NoOrigin)}
     except Exception as e:
         res = {"error": "助手出错：%s: %s" % (type(e).__name__, e)}
     res["notes"] = org.notes
