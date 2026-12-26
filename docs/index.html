@@ -272,7 +272,7 @@ select.col { width: 150px; }
         <label class="field"><span>Y 轴</span><select id="scaleY"><option value="linear">线性</option><option value="log">对数</option></select></label>
         <label class="chk" title="X 轴画绝对值（只改显示，不改数据）"><input type="checkbox" id="optAbsX">|X|</label>
         <label class="chk" title="Y 轴画绝对值（只改显示，不改数据）"><input type="checkbox" id="optAbsY">|Y|</label>
-        <label class="chk"><input type="checkbox" id="optMarkers" checked>点</label>
+        <label class="field" title="网页和送到 Origin 的图都用这个样式"><span>样式</span><select id="optStyle"><option value="lines+markers">点线</option><option value="markers">散点</option><option value="lines">纯线</option></select></label>
         <label class="chk"><input type="checkbox" id="optGrid" checked>网格</label>
         <label class="chk"><input type="checkbox" id="optLegend" checked>图例</label>
         <button class="btn small" id="btnGrad" type="button" title="按色标给一组曲线渐变上色，也能生成 Origin 用的 LabTalk">渐变上色</button>
@@ -2184,7 +2184,7 @@ function updateColumns() {
 }
 $('#selX').onchange = e => { state.x = e.target.value; clearPoints(false); plot(); save(); };
 $('#selY').onchange = e => { state.y = e.target.value; clearPoints(false); plot(); save(); };
-['scaleX', 'scaleY', 'optAbsX', 'optAbsY', 'optMarkers', 'optGrid', 'optLegend'].forEach(id => { $('#' + id).onchange = () => { plot(); save(); }; });
+['scaleX', 'scaleY', 'optAbsX', 'optAbsY', 'optStyle', 'optGrid', 'optLegend'].forEach(id => { $('#' + id).onchange = () => { plot(); save(); }; });
 
 // ------------------------------------------------------------------ plot
 function cssVar(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
@@ -2203,7 +2203,7 @@ function plot() {
     return;
   }
   if (el.querySelector('.plotempty')) el.innerHTML = '';
-  const markers = $('#optMarkers').checked;
+  const mode = $('#optStyle').value;
   // |X| / |Y| only change what is drawn; point indices stay those of the data
   const absX = $('#optAbsX').checked, absY = $('#optAbsY').checked;
   const col = (t, c, abs) => abs ? t.data[c].map(Math.abs) : t.data[c];
@@ -2216,7 +2216,7 @@ function plot() {
     const n = DP.nrows(t);
     const color = grad ? grad[state.traceFiles.length] : TAB10[i % 10];
     traces.push({
-      type: n > 4000 ? 'scattergl' : 'scatter', mode: markers ? 'lines+markers' : 'lines', name: f,
+      type: n > 4000 ? 'scattergl' : 'scatter', mode, name: f,
       x: col(t, x, absX), y: col(t, y, absY), line: { width: 1.5, color },
       marker: { size: 5, color }, opacity: 0.85,
       hovertemplate: `${esc(f)}<br>${esc(x)}=%{x}<br>${esc(y)}=%{y}<extra></extra>`,
@@ -4033,7 +4033,7 @@ function openMapView(M, s) {
 
 // ------------------------------------------------------------------ Origin, through the local helper
 // The page cannot reach COM, so origin_bridge.py runs next to Origin and listens on this computer only.
-const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1, BRIDGE_LATEST = 4;
+const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1, BRIDGE_LATEST = 5;
 async function originCall(op, args = {}) {
   let res, resp;
   try {
@@ -4059,7 +4059,7 @@ function launchBridge() {
   a.href = 'datapro-origin://start';
   document.body.append(a); a.click(); a.remove();
 }
-const bridgeUpdate = v => (v >= BRIDGE_LATEST ? '' : `<p class="warn">助手有新版本，更新后才能用“送到 Origin”和“打开 Origin”：
+const bridgeUpdate = v => (v >= BRIDGE_LATEST ? '' : `<p class="warn">助手有新版本，更新后才能用全部功能（送到 Origin、散点图、打开 Origin）：
   <a href="origin_bridge.py" download>下载 origin_bridge.py</a>，双击它，等窗口显示“装好了”，再点“重新读取”。</p>`);
 const ORIGIN_TARGET = `<div class="grid2"><label>Graph<select name="ograph"><option value="">当前窗口</option></select></label>
   <label>图层<select name="olayer"><option value="1">1</option></select></label></div>
@@ -4161,12 +4161,13 @@ function curvesForOrigin() {
     else empty.push(f);
   });
   if (!curves.length) throw new Error('这些曲线里没有数值点');
-  return { empty, args: { curves, xname: absX ? `|${x}|` : x, yname: absY ? `|${y}|` : y, symbols: $('#optMarkers').checked,
+  return { empty, args: { curves, xname: absX ? `|${x}|` : x, yname: absY ? `|${y}|` : y, style: $('#optStyle').value, symbols: $('#optStyle').value !== 'lines',
     xlog: $('#scaleX').value === 'log', ylog: $('#scaleY').value === 'log' } };
 }
 async function sendToOrigin(call = originCall) {
   const { args, empty } = curvesForOrigin();
   const o = await call('plot', args);
+  if (args.style === 'markers' && o.version < 5) o.notes.push('助手是旧版本，散点画成了点线；点“Origin”按提示更新后再送一次');
   return `已在 Origin 里画出 ${o.curves} 条曲线：图 ${o.graph}，数据在工作簿 ${o.book}${empty.length ? `。没有数值点，跳过了：${empty.join('、')}` : ''}${o.notes.map(n => '\n' + n).join('')}`;
 }
 $('#btnToOrigin').onclick = async () => {
@@ -4582,7 +4583,7 @@ async function saveNow() {
   try {
     await kv('put', 'project', DP.projectToJson(fm));
     await kv('put', 'ui', JSON.stringify({ x: state.x, y: state.y, open: [...state.open], selected: state.selected,
-      scaleX: $('#scaleX').value, scaleY: $('#scaleY').value, absX: $('#optAbsX').checked, absY: $('#optAbsY').checked, markers: $('#optMarkers').checked, grid: $('#optGrid').checked, legend: $('#optLegend').checked, grad: state.grad, gradLast }));
+      scaleX: $('#scaleX').value, scaleY: $('#scaleY').value, absX: $('#optAbsX').checked, absY: $('#optAbsY').checked, style: $('#optStyle').value, grid: $('#optGrid').checked, legend: $('#optLegend').checked, grad: state.grad, gradLast }));
     const srcs = {};
     for (const [name, n] of fm.nodes) if (n.src) srcs[name] = n.src;
     await kv('put', 'sources', JSON.stringify(srcs));
@@ -4630,7 +4631,9 @@ async function start() {
       state.grad = ui.grad ? { ...GRAD_DEFAULTS, ...ui.grad } : null; gradLast = ui.gradLast || state.grad;
       if (ui.scaleX) $('#scaleX').value = ui.scaleX;
       if (ui.scaleY) $('#scaleY').value = ui.scaleY;
-      ['absX', 'absY', 'markers', 'grid', 'legend'].forEach(k => { if (k in ui) $('#opt' + k[0].toUpperCase() + k.slice(1)).checked = ui[k]; });
+      // sessions saved before there was a scatter style only have markers on / off
+      $('#optStyle').value = ui.style || (ui.markers === false ? 'lines' : 'lines+markers');
+      ['absX', 'absY', 'grid', 'legend'].forEach(k => { if (k in ui) $('#opt' + k[0].toUpperCase() + k.slice(1)).checked = ui[k]; });
       for (const [name, src] of Object.entries(JSON.parse((await kv('get', 'sources')) || '{}'))) if (fm.nodes.has(name)) fm.nodes.get(name).src = src;
       for (const [k, h] of Object.entries((await kv('get', 'handles').catch(() => null)) || {})) handles.set(k, h);
       restored = fm.nodes.size > 0;
