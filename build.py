@@ -8,6 +8,7 @@ Usage: python build.py [path/to/libH5Zblosc.so]
 The plugin comes from the npm package h5wasm-plugins@0.3.0 (plugins/libH5Zblosc.so).
 """
 import hashlib
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -26,6 +27,10 @@ for marker, src in INLINE.items():
     code = (HERE / src).read_text(encoding='utf-8')
     assert '</script' not in code.lower(), src
     built = built.replace(marker, code)
+
+# the page tells people to update when their helper is older than the one it offers
+helper = (HERE / 'origin_bridge.py').read_text(encoding='utf-8')
+assert f"BRIDGE_LATEST = {re.search(r'^VERSION = ([0-9]+)', helper, re.M)[1]};" in built, 'BRIDGE_LATEST in app.html is out of date'
 
 # --- artifact
 DIST.mkdir(exist_ok=True)

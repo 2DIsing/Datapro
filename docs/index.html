@@ -4033,15 +4033,15 @@ function openMapView(M, s) {
 
 // ------------------------------------------------------------------ Origin, through the local helper
 // The page cannot reach COM, so origin_bridge.py runs next to Origin and listens on this computer only.
-const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1;
+const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1, BRIDGE_LATEST = 4;
 async function originCall(op, args = {}) {
   let res, resp;
   try {
     resp = await fetch(BRIDGE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...args, op }) });
     res = await resp.json();
   } catch (e) { throw Object.assign(new Error('连不上 Origin 助手'), { offline: true }); }
-  if (resp.status === 400) throw new Error('Origin 助手版本太旧：重新下载 origin_bridge.py，双击再装一次');
-  if (res.error) throw Object.assign(new Error(res.error), { noOrigin: !!res.no_origin });
+  if (resp.status === 400) throw Object.assign(new Error('Origin 助手是旧版本，要先更新'), { outdated: true });
+  if (res.error) throw Object.assign(new Error(res.error), { noOrigin: !!res.no_origin, version: res.version });
   if (!(res.version >= BRIDGE_VERSION)) throw new Error('Origin 助手版本太旧，请重新下载');
   return res;
 }
@@ -4059,6 +4059,8 @@ function launchBridge() {
   a.href = 'datapro-origin://start';
   document.body.append(a); a.click(); a.remove();
 }
+const bridgeUpdate = v => (v >= BRIDGE_LATEST ? '' : `<p class="warn">助手有新版本，更新后才能用“送到 Origin”和“打开 Origin”：
+  <a href="origin_bridge.py" download>下载 origin_bridge.py</a>，双击它，等窗口显示“装好了”，再点“重新读取”。</p>`);
 const ORIGIN_TARGET = `<div class="grid2"><label>Graph<select name="ograph"><option value="">当前窗口</option></select></label>
   <label>图层<select name="olayer"><option value="1">1</option></select></label></div>
   <div class="inline"><label class="chkline" data-online><input type="checkbox" name="oall">本图所有图层</label>
@@ -4113,7 +4115,7 @@ function originTarget(form, onChange = () => {}) {
       el.ograph.innerHTML = info.graphs.map(g => `<option value="${esc(g.name)}">${esc(g.name)}${g.title && g.title !== g.name ? `（${esc(g.title)}）` : ''}</option>`).join('') || '<option value="">没有 Graph 窗口</option>';
       const pick = [keep, info.active].find(n => info.graphs.some(g => g.name === n));
       if (pick) el.ograph.value = pick;
-      st.innerHTML = `<p class="note">已连接 Origin · 项目 ${esc(info.project || '未命名')}${info.notes.map(n => '<br>' + esc(n)).join('')}</p>`;
+      st.innerHTML = `<p class="note">已连接 Origin · 项目 ${esc(info.project || '未命名')}${info.notes.map(n => '<br>' + esc(n)).join('')}</p>${bridgeUpdate(info.version)}`;
       online(true); layers(); onChange();
     },
   };
@@ -4121,7 +4123,7 @@ function originTarget(form, onChange = () => {}) {
     info = null;
     el.ograph.innerHTML = '<option value="">当前窗口</option>';
     st.innerHTML = e.offline ? (tried ? '<p class="warn">助手没有启动。如果浏览器什么都没问，多半是这台电脑还没装过，请按下面的步骤装一次。</p>' : '') + BRIDGE_HELP
-      : `<p class="warn">${esc(e.message)}</p>${e.noOrigin ? '<button class="btn small primary" type="button" data-oopen style="margin-bottom:8px">打开 Origin</button>' : ''}`;
+      : `<p class="warn">${esc(e.message)}</p>${e.noOrigin ? '<button class="btn small primary" type="button" data-oopen style="margin-bottom:8px">打开 Origin</button>' : ''}${e.version ? bridgeUpdate(e.version) : ''}`;
     online(false); layers(); onChange();
   }
   el.ograph.addEventListener('change', () => { layers(); onChange(); });
@@ -4174,7 +4176,7 @@ $('#btnToOrigin').onclick = async () => {
     log(msg); toast(msg.split('。')[0]);
   } catch (e) {
     // not connected yet: the Origin window starts the helper or Origin, and has the same button
-    if (e.offline || e.noOrigin) { originSheet(); return; }
+    if (e.offline || e.noOrigin || e.outdated) { originSheet(); return; }
     log(e.message, true); toast(e.message);
   }
 };
