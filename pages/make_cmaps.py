@@ -1,11 +1,14 @@
-"""Write cmaps.js: 256-step lookup tables of the matplotlib colormaps the desktop mapping window offers."""
+"""Write cmaps.js: 256-step lookup tables of the matplotlib colormaps the desktop mapping window and the Origin colouring tool offer."""
 import json
 from pathlib import Path
 
 import matplotlib
 import numpy as np
 
-NAMES = ["RdBu_r", "viridis", "plasma", "inferno", "magma", "cividis", "coolwarm", "seismic", "hot", "jet", "twilight"]
+NAMES = ["RdBu_r", "viridis", "plasma", "inferno", "magma", "cividis", "coolwarm", "seismic", "hot", "jet", "twilight",
+         # extra maps the Origin curve-colouring tool offers
+         "turbo", "bwr", "RdYlBu_r", "Spectral_r", "rainbow", "gnuplot", "cool", "afmhot", "copper",
+         "Blues", "Reds", "Greens", "Purples", "YlGnBu", "YlOrRd", "PuBuGn", "gray"]
 out = {}
 for name in NAMES:
     rgb = (matplotlib.colormaps[name](np.linspace(0, 1, 256))[:, :3] * 255).round().astype(int)

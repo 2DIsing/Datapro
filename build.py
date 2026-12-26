@@ -1,7 +1,8 @@
 """Build the two published forms of DataPro web.
 
   dist/  the claude.ai artifact: index.html (core.js inlined) + h5plugins/libH5Zblosc.wasm
-  docs/  the stand-alone site for GitHub Pages: full HTML document, manifest, service worker, icons
+  docs/  the stand-alone site for GitHub Pages: full HTML document, manifest, service worker, icons,
+         and origin_bridge.py for download
 
 Usage: python build.py [path/to/libH5Zblosc.so]
 The plugin comes from the npm package h5wasm-plugins@0.3.0 (plugins/libH5Zblosc.so).
@@ -47,12 +48,13 @@ if not icons.exists():
     sys.exit('missing pages/icons: run python pages/make_icons.py')
 DOCS.mkdir(exist_ok=True)
 (DOCS / 'index.html').write_text(site, encoding='utf-8')
-version = hashlib.sha1(site.encode('utf-8') + plugin.read_bytes()).hexdigest()[:10]
+version = hashlib.sha1(site.encode('utf-8') + plugin.read_bytes() + (HERE / 'origin_bridge.py').read_bytes()).hexdigest()[:10]
 (DOCS / 'sw.js').write_text((PAGES / 'sw.js').read_text(encoding='utf-8').replace('__VERSION__', version), encoding='utf-8')
 shutil.copyfile(PAGES / 'manifest.webmanifest', DOCS / 'manifest.webmanifest')
 shutil.copytree(icons, DOCS / 'icons', dirs_exist_ok=True)
 (DOCS / 'h5plugins').mkdir(exist_ok=True)
 shutil.copyfile(plugin, DOCS / 'h5plugins' / 'libH5Zblosc.wasm')
+shutil.copyfile(HERE / 'origin_bridge.py', DOCS / 'origin_bridge.py')
 (DOCS / '.nojekyll').write_text('', encoding='utf-8')
 
 print('built', DIST / 'index.html', 'and', DOCS, 'version', version)

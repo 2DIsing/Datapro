@@ -1,6 +1,6 @@
 // Offline support: the page itself is fetched fresh when online (so updates show up),
 // everything else (pinned CDN libraries, fonts, icons, the blosc plugin) is served from cache.
-const VERSION = 'dcd0f79c84';
+const VERSION = 'bb6f66833b';
 const CACHE = 'datapro-' + VERSION;
 const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png',
   'icons/icon-512.png', 'h5plugins/libH5Zblosc.wasm'];

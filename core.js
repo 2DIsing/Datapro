@@ -946,6 +946,73 @@
       table: it.is_folder ? undefined : decodeTable(it.table) }));
   }
 
+  // ---------------------------------------------------------------- gradient colours for a group of curves
+  // Ported from origin_colormap_gui.py (App.positions, build_labtalk).
+
+  // numbers from free text, split on spaces, commas (also full-width), semicolons and new lines
+  function parseNumberList(text) {
+    const parts = String(text).split(/[\s,;，、；]+/).filter(Boolean), out = parts.map(toNum);
+    const bad = parts.find((p, i) => !Number.isFinite(out[i]));
+    if (bad !== undefined) throw new Error(`“${bad}” 不是数字`);
+    return out;
+  }
+
+  // One colormap position in [0,1] per curve. values: null = evenly spaced; a short list is continued with its
+  // mean step; a non-finite entry gives null (that curve has no value). Returns {pos, warn}.
+  function gradientPositions(n, { values = null, norm = 'linear', lo = 0, hi = 1, rev = false } = {}) {
+    const warn = [];
+    let v;
+    if (values && values.length >= 2) {
+      v = values.slice(0, n);
+      if (values.length < n) {
+        const step = (v[v.length - 1] - v[0]) / (v.length - 1);
+        while (v.length < n) v.push(v[v.length - 1] + step);
+      }
+      if (values.length !== n) warn.push(`值有 ${values.length} 个，曲线有 ${n} 条：${values.length > n ? '多出的忽略' : '缺的按平均间隔外推'}`);
+    } else {
+      if (values) warn.push('至少要两个值，先按等间距上色');
+      v = Array.from({ length: n }, (_, i) => i);
+      norm = 'linear';
+    }
+    const ok = v.filter(Number.isFinite);
+    if (norm === 'rank') {
+      const order = [...new Set(ok)].sort((a, b) => a - b);      // equal values share a colour
+      v = v.map(x => (Number.isFinite(x) ? order.indexOf(x) : NaN));
+    } else if (norm === 'log') {
+      if (ok.some(x => x <= 0)) warn.push('有小于等于 0 的值，不能取对数，改用线性');
+      else v = v.map(Math.log10);
+    }
+    const fin = v.filter(Number.isFinite);
+    const min = Math.min(...fin), span = Math.max(...fin) - min;
+    const pos = v.map(x => {
+      if (!Number.isFinite(x)) return null;
+      const t = span > 0 ? (x - min) / span : 0;
+      return Math.max(0, Math.min(1, lo + (rev ? 1 - t : t) * (hi - lo)));
+    });
+    return { pos, warn };
+  }
+
+  // LabTalk that colours plots 1..n of a layer. One flat statement per curve: inside "doc -e DP" every $() is
+  // substituted once when the block is parsed, so a loop would give all curves the same colour.
+  // colors: [r,g,b] 0..255; graph '' = the active window. -w counts 1/500 pt; -d is the line style (0 = solid).
+  function gradientLabTalk(colors, o) {
+    const out = ['// DataPro 渐变上色'];
+    if (o.graph) out.push(`win -a ${o.graph};`);
+    out.push(`page.active = ${o.layer};`);
+    colors.forEach(([r, g, b], i) => {
+      const c = 0x1000000 + r + (g << 8) + (b << 16), nm = `_dp${i + 1}`;
+      out.push(`range ${nm} = ${o.layer}!${i + 1};`);
+      if (o.line) out.push(`set ${nm} -c ${c};`);
+      if (o.fill) out.push(`set ${nm} -cf ${c};`);
+      if (o.width != null) out.push(`set ${nm} -w ${Math.round(o.width * 500)};`);
+      if (o.style != null) out.push(`set ${nm} -d ${o.style};`);
+      if (o.size != null) out.push(`set ${nm} -z ${o.size};`);
+      if (o.shape != null) out.push(`set ${nm} -k ${o.shape};`);
+    });
+    out.push('doc -uw;');
+    return out.join('\n') + '\n';
+  }
+
   root.DP = {
     FileManager, projectToJson, projectFromJson,
     nrows, makeTable, cloneTable, takeRows, toNum, isMissing,
@@ -955,5 +1022,6 @@
     symmetrize, antisymmetrize, columnMath, splitSweeps,
     mergeAll, mergeSequential, mergeSmart, mergeBase,
     toCsv, xyColumns, xyTsv,
+    parseNumberList, gradientPositions, gradientLabTalk,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
