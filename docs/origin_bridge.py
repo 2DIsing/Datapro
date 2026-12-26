@@ -28,7 +28,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = 6
+VERSION = 7
 PORT = 8765
 ALLOWED = {"https://2dising.github.io"}
 IDLE_RELEASE = 2        # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
@@ -78,6 +78,10 @@ FORMAT_PROPS = [
 
     ("layer.x.thickness",   "X 轴线粗细",        "坐标轴",   "layer", True),
     ("layer.y.thickness",   "Y 轴线粗细",        "坐标轴",   "layer", True),
+    ("layer.x.ticklength",  "X 主刻度线长度",    "坐标轴",   "layer", True),
+    ("layer.y.ticklength",  "Y 主刻度线长度",    "坐标轴",   "layer", True),
+    ("layer.x.tickthickness", "X 主刻度线粗细",  "坐标轴",   "layer", True),
+    ("layer.y.tickthickness", "Y 主刻度线粗细",  "坐标轴",   "layer", True),
     ("layer.x.showAxes",    "X 轴显示 1单边 3边框", "坐标轴", "layer", True),
     ("layer.y.showAxes",    "Y 轴显示 1单边 3边框", "坐标轴", "layer", True),
     ("layer.x.color",       "X 轴颜色",          "坐标轴",   "layer", False),
@@ -88,15 +92,25 @@ FORMAT_PROPS = [
     # 这两个之前被我标反了。xb/yl/xt/yr 是四条轴的标题对象（xb.name$ == "XB"）。
     ("layer.x.label.pt",    "X 刻度数字字号",    "字体",     "layer", True),
     ("layer.y.label.pt",    "Y 刻度数字字号",    "字体",     "layer", True),
-    ("layer.x.label.bold",  "X 刻度数字加粗",    "字体",     "layer", False),
-    ("layer.y.label.bold",  "Y 刻度数字加粗",    "字体",     "layer", False),
+    # 字体是 Origin 的字体编号，1 = 选项里设的默认字体；编号跟着电脑走，换电脑要重新读取
+    ("layer.x.label.font",  "X 刻度数字字体",    "字体",     "layer", True),
+    ("layer.y.label.font",  "Y 刻度数字字体",    "字体",     "layer", True),
+    ("layer.x.label.bold",  "X 刻度数字加粗",    "字体",     "layer", True),
+    ("layer.y.label.bold",  "Y 刻度数字加粗",    "字体",     "layer", True),
     ("xb.fsize",            "X 轴标题字号(下)",  "字体",     "layer", True),
     ("yl.fsize",            "Y 轴标题字号(左)",  "字体",     "layer", True),
     ("xt.fsize",            "X 轴标题字号(上)",  "字体",     "layer", True),
     ("yr.fsize",            "Y 轴标题字号(右)",  "字体",     "layer", True),
     ("legend.fsize",        "图例字号",          "字体",     "layer", True),
-    ("xb.font",             "X 轴标题字体(下)",  "字体",     "layer", False),
-    ("yl.font",             "Y 轴标题字体(左)",  "字体",     "layer", False),
+    ("xb.font",             "X 轴标题字体(下)",  "字体",     "layer", True),
+    ("yl.font",             "Y 轴标题字体(左)",  "字体",     "layer", True),
+    ("xt.font",             "X 轴标题字体(上)",  "字体",     "layer", True),
+    ("yr.font",             "Y 轴标题字体(右)",  "字体",     "layer", True),
+    ("legend.font",         "图例字体",          "字体",     "layer", True),
+
+    # plot.* 不是 LabTalk 属性：读第一条曲线，写的时候给图层里的每一条（见 CURVE_PROPS）
+    ("plot.width",          "曲线粗细 (pt)",     "曲线",     "layer", True),
+    ("plot.size",           "符号大小",          "曲线",     "layer", True),
 
     ("layer.x.type",        "X 坐标 1线性 2对数", "坐标范围", "layer", False),
     ("layer.y.type",        "Y 坐标 1线性 2对数", "坐标范围", "layer", False),
@@ -114,7 +128,13 @@ FORMAT_PROPS = [
 PT_SCALED_PROPS = ("layer.x.label.pt", "layer.y.label.pt",
                    "xb.fsize", "yl.fsize", "xt.fsize", "yr.fsize",
                    "legend.fsize",
-                   "layer.x.thickness", "layer.y.thickness")
+                   "layer.x.thickness", "layer.y.thickness",
+                   "layer.x.ticklength", "layer.y.ticklength",
+                   "layer.x.tickthickness", "layer.y.tickthickness",
+                   "plot.width", "plot.size")
+
+CURVE_PROPS = {"plot.width": ("-w", 500), "plot.size": ("-z", 1)}      # set / get 的选项，每单位对应的数值
+TEXT_OBJECTS = ("xb.", "yl.", "xt.", "yr.", "legend.")
 
 
 def screen_px_per_mm():
@@ -349,8 +369,18 @@ class Origin:
         return out
 
     def read_prop(self, graph, layer, prop):
+        if prop in CURVE_PROPS:
+            return self.read_curves(graph, layer, prop)[0]
         self.execute("win -a %s; page.active = %d;" % (graph, layer))
         return self.read_expr("_pv = %s;" % prop)
+
+    def read_curves(self, graph, layer, prop):
+        """图层里每条曲线的值；没有曲线时是 [None]。"""
+        opt, unit = CURVE_PROPS[prop]
+        names = self.plot_names(graph, layer)
+        self.execute("win -a %s; page.active = %d;" % (graph, layer))
+        vals = [self.read_plot(nm, opt) for nm in names]
+        return [None if v is None else v / unit for v in vals] or [None]
 
     def read_plot(self, name, opt):
         return self.read_expr("get %s %s _pv;" % (name, opt))
@@ -580,18 +610,30 @@ class Origin:
             # 写后面的项可能改掉前面的（例如改页面宽度会重置分辨率），所以全部写完再统一核对，不对就整套重写
             for _ in range(3):
                 for prop, val in vals.items():
-                    self.execute("win -a %s; page.active = %d; %s = %.10g;" % (graph, layer, prop, val))
+                    if prop in CURVE_PROPS:
+                        opt, unit = CURVE_PROPS[prop]
+                        self._write_plots(graph, [(layer, nm, opt, val * unit) for nm in self.plot_names(graph, layer)])
+                    else:
+                        self.execute("win -a %s; page.active = %d; %s = %.10g;" % (graph, layer, prop, val))
                 self.execute("win -a %s; doc -uw;" % graph)
-                bad = []
+                bad, absent = [], []
                 for prop, val in vals.items():
-                    back = self.read_prop(graph, layer, prop)
+                    if prop in CURVE_PROPS:         # 报告差得最远的那条
+                        got = self.read_curves(graph, layer, prop)
+                        back = None if None in got else max(got, key=lambda v: abs(v - val))
+                    else:
+                        back = self.read_prop(graph, layer, prop)
+                    if back is None and prop.startswith(TEXT_OBJECTS):
+                        absent.append(prop)         # 这个图没有这个标题或图例，不算失败
+                        continue
                     # 页面像素和字号 Origin 会取整，其余按相对误差核对
-                    tol = 0.51 if re.match(r"page\.|.*(\.pt|\.fsize)$", prop) else max(1e-6, abs(val) * 0.02)
+                    tol = (0.51 if re.match(r"page\.|.*(\.pt|\.fsize)$", prop) else
+                           max(0.06, abs(val) * 0.02) if prop in CURVE_PROPS else max(1e-6, abs(val) * 0.02))
                     if back is None or abs(back - val) > tol:
                         bad.append({"prop": prop, "want": val, "got": back})
                 if not bad:
                     break
-            res.append({"graph": graph, "layer": layer, "n": len(vals), "bad": bad, "mm": self._page_mm(graph)})
+            res.append({"graph": graph, "layer": layer, "n": len(vals) - len(absent), "bad": bad, "mm": self._page_mm(graph)})
         return {"results": res}
 
     def _page_mm(self, graph):
