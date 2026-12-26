@@ -120,7 +120,7 @@ select.col { width: 150px; }
 .mapview .colorrow input[type=color] { width: 44px; height: 36px; padding: 0; border: 1px solid var(--line); border-radius: 7px; background: none; }
 .mapview .inline { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 14px; }
 .mapview .inline input[type=text] { width: 7.5em; }
-.sheet textarea { width: 100%; min-height: 70px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--panel); font: 13px var(--mono); }
+.sheet textarea { box-sizing: border-box; width: 100%; min-height: 70px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--panel); font: 13px var(--mono); }
 .sheet .grid2 select { width: 100%; }
 .sheet details { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; }
 .sheet details summary { cursor: pointer; font-size: 14px; font-weight: 500; }
@@ -154,6 +154,13 @@ select.col { width: 150px; }
 .sheet .menu { display: grid; gap: 8px; }
 .sheet .menu .btn { justify-content: flex-start; min-height: 48px; }
 .sheet .menu .btn small { color: var(--muted); margin-left: auto; font-size: 12px; }
+.gradbar, .gradsw { height: 22px; border: 1px solid var(--line); border-radius: 4px; }
+.gradsw { height: 34px; display: flex; overflow: hidden; }
+.gradsw span { flex: 1; min-width: 0; }
+.sheet .rangerow { display: grid; grid-template-columns: 2em minmax(0, 1fr) 3em; gap: 8px; align-items: center; font-size: 14px; }
+.sheet .grid2 input, .sheet .grid2 select { box-sizing: border-box; }
+.sheet .rangerow input { width: 100%; accent-color: var(--accent); }
+.sheet .warn { color: var(--danger); font-size: 13px; }
 .note { font-size: 13px; color: var(--muted); }
 .sheet .grow { flex: 1; }
 .sheet .inline { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -235,6 +242,7 @@ select.col { width: 150px; }
         <label class="chk"><input type="checkbox" id="optMarkers" checked>点</label>
         <label class="chk"><input type="checkbox" id="optGrid" checked>网格</label>
         <label class="chk"><input type="checkbox" id="optLegend" checked>图例</label>
+        <button class="btn small" id="btnGrad" type="button" title="按色标给一组曲线渐变上色，也能生成 Origin 用的 LabTalk">渐变上色</button>
         <span class="live" id="liveCtl">
           <button class="btn small" id="btnRefresh" type="button" title="重新读取选中文件的最新版本">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3"/></svg>刷新</button>
@@ -291,6 +299,7 @@ const state = {
   zoomed: false,           // view differs from the full-data view
   points: new Map(),       // file -> Set(row index)
   end: null,               // 两端 mode: the first end picked, { f, idx }
+  grad: null,              // 渐变上色 settings; null = the default colour cycle
   traceFiles: [],
   plotKey: '',
 };
@@ -492,14 +501,16 @@ function plot() {
   const col = (t, c, abs) => abs ? t.data[c].map(Math.abs) : t.data[c];
   const traces = [];
   state.traceFiles = [];
+  const grad = state.grad && gradColors(state.grad, drawnFiles()).css;
   files.forEach((f, i) => {
     const t = fm.current(f);
     if (!t || !t.columns.includes(x) || !t.columns.includes(y)) return;
     const n = DP.nrows(t);
+    const color = grad ? grad[state.traceFiles.length] : TAB10[i % 10];
     traces.push({
       type: n > 4000 ? 'scattergl' : 'scatter', mode: markers ? 'lines+markers' : 'lines', name: f,
-      x: col(t, x, absX), y: col(t, y, absY), line: { width: 1.5, color: TAB10[i % 10] },
-      marker: { size: 5, color: TAB10[i % 10] }, opacity: 0.85,
+      x: col(t, x, absX), y: col(t, y, absY), line: { width: 1.5, color },
+      marker: { size: 5, color }, opacity: 0.85,
       hovertemplate: `${esc(f)}<br>${esc(x)}=%{x}<br>${esc(y)}=%{y}<extra></extra>`,
     });
     state.traceFiles.push(f);
@@ -1860,7 +1871,7 @@ async function saveFile(filename, data) {
     return;
   }
   const ext = filename.split('.').pop().toLowerCase();
-  const type = { csv: 'text/csv', json: 'application/json', zip: 'application/zip',
+  const type = { csv: 'text/csv', png: 'image/png', json: 'application/json', zip: 'application/zip',
     xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }[ext] || 'application/octet-stream';
   const file = new File([data], filename, { type });
   // iPhone/iPad: the share sheet ("存储到文件" -> Dropbox). It needs a fresh tap, because building
@@ -1941,10 +1952,13 @@ async function exportXlsx() {
 async function copyXY() {
   const r = DP.xyTsv(selectedFiles(), state.x, state.y, n => fm.current(n));
   if (!r) { toast(`选中的文件里没有 ${state.x} / ${state.y} 列`); return; }
-  try { await navigator.clipboard.writeText(r.text); toast(`已复制 ${r.pairs} 组 X/Y`); log(`已复制 ${r.pairs} 组 X/Y 到剪贴板`); }
+  await copyText('复制 X/Y', r.text, `已复制 ${r.pairs} 组 X/Y`);
+}
+async function copyText(title, text, done) {
+  try { await navigator.clipboard.writeText(text); toast(done); log(done + '到剪贴板'); }
   catch (e) {
-    sheet('复制 X/Y', '这个窗口不允许直接写剪贴板。全选下面的文字后手动复制。',
-      `<textarea style="width:100%;height:200px;font:12px var(--mono)" readonly id="copyArea">${esc(r.text.slice(0, 200000))}</textarea>`,
+    sheet(title, '这个窗口不允许直接写剪贴板。全选下面的文字后手动复制。',
+      `<textarea style="width:100%;height:200px;font:12px var(--mono)" readonly id="copyArea">${esc(text.slice(0, 200000))}</textarea>`,
       [{ label: '关闭', value: null }]);
     setTimeout(() => { const a = $('#copyArea'); if (a) { a.focus(); a.select(); } }, 50);
   }
@@ -2309,6 +2323,204 @@ function openMapView(M, s) {
   q('mvSvg').onclick = () => image('svg').catch(e => toast('导出图片失败：' + e.message));
 }
 
+// ------------------------------------------------------------------ 渐变上色 (port of origin_colormap_gui.py)
+// Colours the curves drawn here. A web page has no COM access to Origin, so for Origin it writes the LabTalk instead.
+const GRAD_DEFAULTS = { cmap: 'viridis', rev: false, lo: 0.05, hi: 0.95, src: 'even', manual: '', col: '', agg: 'mean', norm: 'linear',
+  graph: '', layer: 1, line: true, fill: true, width: '', style: '', size: '', shape: '', cbDir: 'v', cbMode: 'smooth', cbW: 120, cbH: 900 };
+const AGGS = [['mean', '平均值'], ['median', '中位数'], ['max', '最大值'], ['min', '最小值'], ['first', '第一个点']];
+const NO_VALUE = [153, 153, 153];     // curves without a mapping value are drawn grey
+let gradLast = null;                  // last applied settings, kept when the gradient is switched off
+
+function drawnFiles() {
+  return selectedFiles().filter(f => { const t = fm.current(f); return t && t.columns.includes(state.x) && t.columns.includes(state.y); });
+}
+function columnValue(t, col, agg) {
+  if (!t || !t.columns.includes(col)) return NaN;
+  const a = t.data[col].map(DP.toNum).filter(Number.isFinite);
+  if (!a.length) return NaN;
+  if (agg === 'first') return a[0];
+  if (agg === 'mean') return a.reduce((p, c) => p + c, 0) / a.length;
+  if (agg === 'max') return a.reduce((p, c) => Math.max(p, c));
+  if (agg === 'min') return a.reduce((p, c) => Math.min(p, c));
+  a.sort((p, c) => p - c);
+  const m = a.length >> 1;
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+const gradLut = name => DP.mapping.lutFromHex(DP_CMAPS[name] || DP_CMAPS.viridis);
+const rgb255 = c => c.map(v => Math.round(v * 255));
+const cssRgb = c => `rgb(${c.join(',')})`;
+// files: the curves in drawing order; n only differs from their number when colouring some other Origin graph
+function gradColors(g, files, n = files.length) {
+  let values = null;
+  const notes = [];
+  if (g.src === 'manual') {
+    try { values = DP.parseNumberList(g.manual); } catch (e) { notes.push(e.message + '，先按等间距上色'); }
+  } else if (g.src === 'column') {
+    values = files.map(f => columnValue(fm.current(f), g.col, g.agg));
+    const miss = values.filter(v => !Number.isFinite(v)).length;
+    if (miss) notes.push(`${miss} 条曲线在“${g.col}”列没有数值，画成灰色`);
+  }
+  const { pos, warn } = DP.gradientPositions(n, { values, norm: g.norm, lo: g.lo, hi: g.hi, rev: g.rev });
+  const lut = gradLut(g.cmap);
+  const rgb = pos.map(p => (p === null ? NO_VALUE : rgb255(DP.mapping.sample(lut, p))));
+  return { rgb, css: rgb.map(cssRgb), pos, values, warn: notes.concat(warn) };
+}
+// Plain colour strip, no frame or ticks; vertical strips start at the bottom
+function gradStrip(g, c) {
+  const w = Math.round(g.cbW), h = Math.round(g.cbH);
+  if (!(w >= 1 && h >= 1 && w <= 8000 && h <= 8000)) throw new Error('色条像素要在 1 到 8000 之间');
+  const vert = g.cbDir === 'v', len = vert ? h : w;
+  let at;
+  if (g.cbMode === 'steps') at = f => c.rgb[Math.min(c.rgb.length - 1, Math.floor(f * c.rgb.length))];
+  else {
+    // from the first curve to the last; when the values are not in order, from the lowest value to the highest
+    const p = c.pos.filter(x => x !== null), lut = gradLut(g.cmap);
+    let a = p[0], b = p[p.length - 1];
+    if (p.length < 2 || Math.abs(b - a) < Math.max(...p) - Math.min(...p) - 1e-9 || a === b) [a, b] = g.rev ? [g.hi, g.lo] : [g.lo, g.hi];
+    at = f => rgb255(DP.mapping.sample(lut, a + (b - a) * f));
+  }
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  for (let i = 0; i < len; i++) {
+    ctx.fillStyle = cssRgb(at(len > 1 ? i / (len - 1) : 0));
+    if (vert) ctx.fillRect(0, h - 1 - i, w, 1); else ctx.fillRect(i, 0, 1, h);
+  }
+  return new Promise((res, rej) => cv.toBlob(b => (b ? res(b) : rej(new Error('生成失败'))), 'image/png'));
+}
+// first column with numbers in a text or Excel file
+async function firstNumericColumn(file) {
+  let rows;
+  if (/\.xlsx?$/i.test(file.name)) {
+    await loadScript('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js');
+    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1 });
+  } else rows = (await file.text()).split(/\r?\n/).map(l => l.trim().split(/[\t,;]|\s+/));
+  const width = rows.reduce((m, r) => Math.max(m, r.length), 0);
+  for (let c = 0; c < width; c++) {
+    const v = rows.map(r => DP.toNum(r[c])).filter(Number.isFinite);
+    if (v.length) return v;
+  }
+  throw new Error('文件里没有数值列');
+}
+
+async function gradDialog() {
+  const files = drawnFiles(), cols = columnsOf(files);
+  const S = { ...GRAD_DEFAULTS, ...(state.grad || gradLast || {}) };
+  if (!cols.includes(S.col)) S.col = cols[0] || '';
+  if (!cols.length && S.src === 'column') S.src = 'even';
+  const options = (list, cur) => list.map(([v, l]) => `<option value="${esc(v)}"${String(v) === String(cur) ? ' selected' : ''}>${esc(l)}</option>`).join('');
+  const select = (name, label, list) => `<label>${label}<select name="${name}">${options(list, S[name])}</select></label>`;
+  const input = (name, label, extra = '') => `<label>${label}<input type="text" name="${name}" value="${esc(S[name])}" autocomplete="off" ${extra}></label>`;
+  const check = (name, label) => `<label class="chkline"><input type="checkbox" name="${name}"${S[name] ? ' checked' : ''}>${label}</label>`;
+  const range = (name, label) => `<div class="rangerow"><span>${label}</span><input type="range" name="${name}" min="0" max="1" step="0.01" value="${S[name]}" aria-label="截取${label}"><span data-v="${name}"></span></div>`;
+  const body = `
+    <fieldset><legend>色标</legend>
+      <div class="grid2">${select('cmap', '色标', CMAP_NAMES.map(n => [n, n]))}<label class="chkline" style="display:flex;align-self:end"><input type="checkbox" name="rev"${S.rev ? ' checked' : ''}>反转</label></div>
+      <div class="gradbar" data-bar></div>${range('lo', '起')}${range('hi', '止')}
+      <div class="gradsw" data-sw></div><div class="note" data-info></div><div class="warn" data-warn role="status"></div></fieldset>
+    <fieldset><legend>映射值（每条曲线取色标上的哪个位置）</legend>
+      ${radios('src', [['even', '按曲线顺序等间距'], ...(cols.length ? [['column', '从每个文件的某一列提取']] : []), ['manual', '手动填写，或从文件读取']], S.src)}
+      <div class="grid2" data-src="column">${select('col', '列', cols.map(c => [c, c]))}${select('agg', '取值方式', AGGS)}</div>
+      <div data-src="manual"><textarea name="manual" aria-label="映射值" placeholder="例如 4, 10, 50, 100, 200">${esc(S.manual)}</textarea>
+        <button class="btn small" type="button" data-act="read">从文件读取…</button><input type="file" data-file accept=".txt,.csv,.dat,.xlsx,.xls" hidden></div>
+      <div class="grid2" data-norm>${select('norm', '归一化', [['linear', '线性'], ['log', '对数'], ['rank', '按排名等间距']])}</div></fieldset>
+    <details><summary>用到 Origin（LabTalk）</summary>
+      <p class="note">网页不能直接控制 Origin：复制下面的脚本，粘进 Origin 的 Script Window，全选后回车执行。第 i 种颜色给图层里的第 i 条曲线。曲线若是成组的（Group），先在 Plot Details 里取消，否则颜色会被组设置盖掉。</p>
+      <div class="grid2">${input('graph', 'Graph 窗口短名（留空 = 当前窗口）', 'placeholder="Graph1"')}
+        <label>图层<input type="number" name="layer" min="1" step="1" value="${esc(S.layer)}"></label>
+        <label>曲线数<input type="number" name="count" min="1" max="2000" step="1" value="${files.length || 10}"></label><span></span></div>
+      ${check('line', '线 / 符号边框色')}${check('fill', '符号填充色')}
+      <div class="grid2" style="margin-bottom:10px">${input('width', '线宽 pt（留空不改）', 'inputmode="decimal"')}
+        ${select('style', '线型', [['', '不改'], [0, '实线'], [1, '虚线'], [2, '点线'], [3, '点划线'], [4, '双点划线'], [5, '短虚线'], [6, '短点线'], [7, '短点划线']])}
+        ${input('size', '符号大小（留空不改）', 'inputmode="decimal"')}
+        ${select('shape', '符号形状', [['', '不改'], [0, '无'], [1, '方'], [2, '圆'], [3, '上三角'], [4, '下三角'], [5, '菱形'], [6, '十字 +'], [7, '叉 ×'], [8, '星 *']])}</div>
+      <button class="btn small" type="button" data-act="labtalk">复制 LabTalk</button></details>
+    <details><summary>色条图片</summary>
+      <div class="grid2" style="margin-bottom:10px">${select('cbDir', '方向', [['v', '竖向'], ['h', '横向']])}${select('cbMode', '模式', [['smooth', '连续渐变'], ['steps', '按曲线分段']])}
+        <label>宽（像素）<input type="number" name="cbW" min="1" max="8000" value="${esc(S.cbW)}"></label><label>高（像素）<input type="number" name="cbH" min="1" max="8000" value="${esc(S.cbH)}"></label></div>
+      <div class="inline"><button class="btn small" type="button" data-act="cbcopy">复制图片</button><button class="btn small" type="button" data-act="cbsave">保存 PNG</button></div></details>`;
+
+  const read = form => {
+    const v = n => form.elements[n].value, c = n => form.elements[n].checked, num = n => Number(v(n));
+    return { cmap: v('cmap'), rev: c('rev'), lo: num('lo'), hi: num('hi'), src: v('src'), manual: v('manual'), col: v('col'), agg: v('agg'),
+      norm: v('norm'), graph: v('graph').trim(), layer: num('layer'), line: c('line'), fill: c('fill'), width: v('width').trim(), style: v('style'),
+      size: v('size').trim(), shape: v('shape'), cbDir: v('cbDir'), cbMode: v('cbMode'), cbW: num('cbW'), cbH: num('cbH') };
+  };
+  const r = await sheet('渐变上色', files.length ? `当前图里的 ${files.length} 条曲线` : '当前没有画曲线，也可以只用来生成 Origin 脚本或色条', body,
+    [{ label: '取消', value: null }, ...(state.grad ? [{ label: '恢复默认配色', value: 'off' }] : []),
+      { label: '应用', value: 'ok', primary: true }],
+    scrim => {
+      const form = scrim.querySelector('form'), q = s => form.querySelector(s);
+      // 曲线数 only matters for Origin; the preview follows it so what is shown is what gets copied
+      const count = () => Math.max(1, Math.min(2000, Math.round(Number(form.elements.count.value)) || files.length || 1));
+      const colors = g => gradColors(g, files, count());
+      const sync = () => {
+        const g = read(form), c = colors(g), lut = gradLut(g.cmap);
+        form.querySelectorAll('[data-src]').forEach(e => { e.hidden = e.dataset.src !== g.src; });
+        q('[data-norm]').hidden = g.src === 'even';
+        const stops = Array.from({ length: 65 }, (_, i) => cssRgb(rgb255(DP.mapping.sample(lut, i / 64))));
+        q('[data-bar]').style.background = `linear-gradient(90deg, ${stops.join(',')})`;
+        for (const k of ['lo', 'hi']) q(`[data-v=${k}]`).textContent = g[k].toFixed(2);
+        q('[data-sw]').innerHTML = c.css.map((s, i) => `<span style="background:${s}" title="${i + 1}${files[i] ? '. ' + esc(files[i]) : ''}"></span>`).join('');
+        const shown = (c.values || []).slice(0, 8).map(x => (Number.isFinite(x) ? Number(x.toPrecision(5)) : '–')).join(', ');
+        q('[data-info]').textContent = `${c.rgb.length} 条曲线` + (shown ? ` · 值：${shown}${c.values.length > 8 ? ' …' : ''}` : '');
+        q('[data-warn]').textContent = c.warn.join('；');
+      };
+      form.addEventListener('input', sync);
+      form.addEventListener('change', sync);
+      const fileInput = q('[data-file]');
+      fileInput.onchange = async () => {
+        const file = fileInput.files[0];
+        fileInput.value = '';
+        if (!file) return;
+        try { form.elements.manual.value = (await firstNumericColumn(file)).join(', '); sync(); }
+        catch (e) { toast('读取失败：' + e.message); }
+      };
+      const act = {
+        read: () => fileInput.click(),
+        labtalk: () => {
+          const g = read(form), opt = (s, name, min) => {
+            if (s === '') return null;
+            const x = DP.toNum(s);
+            if (!(Number.isFinite(x) && x >= min)) throw new Error(`${name}要填数字`);
+            return x;
+          };
+          // the name goes into a script, so only what Origin allows in a window short name
+          if (g.graph && !/^[A-Za-z][A-Za-z0-9]*$/.test(g.graph)) throw new Error('Graph 要填窗口短名，例如 Graph1');
+          if (!(Number.isInteger(g.layer) && g.layer >= 1)) throw new Error('图层要填正整数');
+          const c = colors(g);
+          const text = DP.gradientLabTalk(c.rgb, { graph: g.graph, layer: g.layer, line: g.line, fill: g.fill,
+            width: opt(g.width, '线宽', 0), style: opt(g.style, '线型', 0), size: opt(g.size, '符号大小', 0), shape: opt(g.shape, '符号形状', 0) });
+          return copyText('复制 LabTalk', text, `已复制 ${c.rgb.length} 条曲线的 LabTalk`);
+        },
+        cbcopy: async () => {
+          const g = read(form), png = gradStrip(g, colors(g));
+          // Safari needs the write to start inside the click, so it gets the promise
+          try { await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]); }
+          catch (e) { await png; throw new Error('这个窗口不允许复制图片，请用“保存 PNG”'); }
+          toast('色条已复制，可以直接粘进 PPT');
+        },
+        cbsave: async () => { const g = read(form); await saveFile(`colorbar_${g.cmap}.png`, await gradStrip(g, colors(g))); },
+      };
+      form.addEventListener('click', async e => {
+        const b = e.target.closest('[data-act]');
+        if (!b) return;
+        try { await act[b.dataset.act](); } catch (err) { toast(err.message); }
+      });
+      sync();
+    });
+  if (!r) return;
+  gradLast = read(r.form);
+  state.grad = r.action === 'off' ? null : gradLast;
+  if (state.grad) {
+    const { warn } = gradColors(state.grad, files);
+    log(`渐变上色：${state.grad.cmap}，${files.length} 条曲线${warn.length ? '。' + warn.join('；') : ''}`, warn.length > 0);
+  } else log('已恢复默认配色');
+  plot(); save();
+}
+$('#btnGrad').onclick = gradDialog;
+
 // ------------------------------------------------------------------ autosave (this browser only)
 const DB = 'datapro-web', STORE = 'kv';
 function idb() {
@@ -2333,7 +2545,7 @@ async function saveNow() {
   try {
     await kv('put', 'project', DP.projectToJson(fm));
     await kv('put', 'ui', JSON.stringify({ x: state.x, y: state.y, open: [...state.open], selected: state.selected,
-      scaleX: $('#scaleX').value, scaleY: $('#scaleY').value, absX: $('#optAbsX').checked, absY: $('#optAbsY').checked, markers: $('#optMarkers').checked, grid: $('#optGrid').checked, legend: $('#optLegend').checked }));
+      scaleX: $('#scaleX').value, scaleY: $('#scaleY').value, absX: $('#optAbsX').checked, absY: $('#optAbsY').checked, markers: $('#optMarkers').checked, grid: $('#optGrid').checked, legend: $('#optLegend').checked, grad: state.grad, gradLast }));
     const srcs = {};
     for (const [name, n] of fm.nodes) if (n.src) srcs[name] = n.src;
     await kv('put', 'sources', JSON.stringify(srcs));
@@ -2378,6 +2590,7 @@ async function start() {
       state.x = ui.x || ''; state.y = ui.y || '';
       state.open = new Set((ui.open || []).filter(n => fm.nodes.has(n)));
       state.selected = (ui.selected || []).filter(n => fm.nodes.has(n));
+      state.grad = ui.grad ? { ...GRAD_DEFAULTS, ...ui.grad } : null; gradLast = ui.gradLast || state.grad;
       if (ui.scaleX) $('#scaleX').value = ui.scaleX;
       if (ui.scaleY) $('#scaleY').value = ui.scaleY;
       ['absX', 'absY', 'markers', 'grid', 'legend'].forEach(k => { if (k in ui) $('#opt' + k[0].toUpperCase() + k.slice(1)).checked = ui[k]; });
