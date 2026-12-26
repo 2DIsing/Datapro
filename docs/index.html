@@ -4033,7 +4033,7 @@ function openMapView(M, s) {
 
 // ------------------------------------------------------------------ Origin, through the local helper
 // The page cannot reach COM, so origin_bridge.py runs next to Origin and listens on this computer only.
-const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1, BRIDGE_LATEST = 5;
+const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1, BRIDGE_LATEST = 6;
 async function originCall(op, args = {}) {
   let res, resp;
   try {
@@ -4204,7 +4204,7 @@ function originSheet() {
       <div class="inline"><button class="btn small" type="button" data-act="pread">读取当前图</button><button class="btn small primary" type="button" data-act="pwrite">应用到目标图</button>
         <button class="btn small" type="button" data-act="psave">存成文件</button><button class="btn small" type="button" data-act="pload">载入</button><input type="file" data-pfile accept=".json" hidden></div>
       <label class="chkline"><input type="checkbox" name="pall">应用到所有 Graph（各图的第 1 层）</label>
-      <label class="chkline"><input type="checkbox" name="pfix">按当前屏幕校正，让“复制页面”粘进 PPT 的大小跨电脑一致（会改变页面物理尺寸）</label>
+      <label class="chkline"><input type="checkbox" name="pfix">按当前屏幕校正：预设来自另一台电脑、要用“复制页面”粘进 PPT 时才勾</label>
       <div class="note" data-psrc></div><div data-props></div></details>
     <details><summary>等尺寸导出</summary>
       <p class="note">固定用整页模式，图片大小只由页面决定，和图里画了什么无关。</p>
@@ -4293,7 +4293,8 @@ function originSheet() {
         const o = await target.call('preset_write', { targets, values, px_per_mm: el.pfix.checked ? preset.screen_px_per_mm : null });
         const bad = o.results.filter(x => x.bad.length);
         result((bad.length ? bad.map(x => `${x.graph} 图层 ${x.layer}：${x.bad.length} 项没写进去（${x.bad.slice(0, 5).map(b => `${b.prop} 目标 ${b.want}，读回 ${b.got}`).join('；')}）`).join('\n')
-          : `${targets.length} 个图层，每个 ${Object.keys(values).length} 项，读回核对一致`) + notes(o), bad.length > 0);
+          : `${targets.length} 个图层，每个 ${Object.keys(values).length} 项，读回核对一致`)
+          + o.results.filter((x, i, a) => x.mm && a.findIndex(y => y.graph === x.graph) === i).map(x => `\n${x.graph} 的页面：${x.mm.map(v => v.toFixed(1)).join(' × ')} mm`).join('') + notes(o), bad.length > 0);
       },
       psave: async () => { collect(); await saveFile(`origin_preset_${stamp()}.json`, JSON.stringify(preset, null, 2)); },
       pload: () => q('[data-pfile]').click(),
