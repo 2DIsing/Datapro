@@ -5,11 +5,14 @@ DataPro 的 Origin 助手
 网页不能直接调用 COM，所以在装了 Origin 的 Windows 电脑上运行这个小程序：它只监听本机
 127.0.0.1:8765，把 DataPro 网页发来的操作（上色、格式预设、导出）转给已经打开的 Origin。
 
-依赖:  pip install pywin32
-运行:  python origin_bridge.py        （窗口开着就行，Ctrl+C 退出）
+安装:  双击运行一次（需要 python.org 的 Python；缺 pywin32 时会自动装）。它把自己复制到
+       %LOCALAPPDATA%\\DataPro，并在当前用户的注册表里登记 datapro-origin: 链接，不需要管理员权限。
+       之后网页会自动唤起它，在后台运行，一小时没人用就退出。
+卸载:  python origin_bridge.py --uninstall
+调试:  python origin_bridge.py --console    （不安装，在窗口里运行，Ctrl+C 退出）
 
 安全: 只接受 DataPro 网页发来的请求（检查 Origin 和 Host 头），也没有“执行任意 LabTalk”的接口，
-每个参数都先检查再拼进脚本。网页放在别的网址时：python origin_bridge.py --allow https://你的网址
+每个参数都先检查再拼进脚本。网页放在别的网址时：python origin_bridge.py --allow https://你的网址（安装时加上，会一起记住）
 
 COM / LabTalk 部分来自 origin_colormap_gui.py。
 """
@@ -25,10 +28,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = 1
+VERSION = 2
 PORT = 8765
 ALLOWED = {"https://2dising.github.io"}
 IDLE_RELEASE = 20       # 秒。拿着 COM 引用时 Origin 关不掉，所以闲下来就松手，下次操作再连
+IDLE_EXIT = 3600        # 秒。后台运行时这么久没人用就退出，网页需要时会再唤起
 MAX_BODY = 4 * 1024 * 1024
 _SENTINEL = -987654321.0
 
@@ -509,6 +513,7 @@ class Origin:
 #  HTTP：网络线程只收发，COM 操作排队交给主线程
 # ======================================================================
 JOBS = queue.Queue()
+BACKGROUND = False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -544,6 +549,9 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < n <= MAX_BODY:
                 raise ValueError
             req = json.loads(self.rfile.read(n).decode("utf-8"))
+            if req["op"] == "quit":         # 安装新版本时用来换下正在运行的旧版本
+                self.reply(200, {"version": VERSION})
+                return JOBS.put(None)
             op = getattr(Origin, "op_" + req["op"])
         except Exception:
             return self.reply(400, {"error": "看不懂的请求，助手可能要更新"})
@@ -567,37 +575,34 @@ def run_job(org, op, req):
         res = {"error": "助手出错：%s: %s" % (type(e).__name__, e)}
     res["notes"] = org.notes
     res["version"] = VERSION
+    res["installed"] = BACKGROUND
     print(time.strftime("%H:%M:%S"), req["op"], res.get("error") or "完成")
     return res
 
 
-def main():
-    global PORT
-    if hasattr(sys.stdout, "reconfigure"):      # 控制台编码显示不了中文时不要因此崩溃
-        sys.stdout.reconfigure(errors="replace")
-    ap = argparse.ArgumentParser(description="DataPro 的 Origin 助手")
-    ap.add_argument("--allow", action="append", default=[], metavar="网址", help="另外允许的网页地址")
-    ap.add_argument("--port", type=int, default=PORT)
-    args = ap.parse_args()
-    PORT = args.port
-    ALLOWED.update(re.sub(r"^(https?://[^/]+).*", r"\1", u).lower() for u in args.allow)
+def serve():
+    """阻塞运行，直到 Ctrl+C、收到 quit，或者后台运行时闲置太久。端口被占时抛 OSError。"""
+    # Windows 上 SO_REUSEADDR 会让两个助手同时占用一个端口
     ThreadingHTTPServer.allow_reuse_address = sys.platform != "win32"
-    try:
-        srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    except OSError as e:
-        sys.exit("端口 %d 打不开（助手是不是已经开着了？）：%s" % (PORT, e))
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print("Origin 助手已启动，回到 DataPro 网页点“Origin”。这个窗口保持打开，Ctrl+C 退出。")
+    print("Origin 助手 v%d 已启动" % VERSION, flush=True)
     org, last = Origin(), time.monotonic()
     try:
         while True:
             try:
-                op, req, box, done = JOBS.get(timeout=0.5)
+                job = JOBS.get(timeout=0.5)
             except queue.Empty:
-                if time.monotonic() - last > IDLE_RELEASE:
+                idle = time.monotonic() - last
+                if idle > IDLE_RELEASE:
                     org.release()
+                if BACKGROUND and idle > IDLE_EXIT:
+                    break
                 continue
+            if job is None:
+                break
+            op, req, box, done = job
             box.update(run_job(org, op, req))
             done.set()
             last = time.monotonic()
@@ -605,6 +610,156 @@ def main():
         pass
     finally:
         org.release()
+        srv.shutdown()
+        srv.server_close()
+
+
+# ======================================================================
+#  安装：只动当前用户自己的文件夹和注册表
+# ======================================================================
+SCHEME = "datapro-origin"
+REG_KEY = "Software\\Classes\\" + SCHEME
+
+
+def home_dir():
+    return os.path.join(os.environ["LOCALAPPDATA"], "DataPro")
+
+
+def ask_quit():
+    """让正在运行的助手退出。返回端口现在是不是空的。"""
+    import socket
+    import urllib.request
+    try:
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(urllib.request.Request(
+            "http://127.0.0.1:%d/" % PORT, data=b'{"op": "quit"}',
+            headers={"Origin": sorted(ALLOWED)[0], "Content-Type": "application/json"}), timeout=5).close()
+    except Exception:
+        pass
+    for _ in range(20):
+        with socket.socket() as c:
+            c.settimeout(0.5)
+            if c.connect_ex(("127.0.0.1", PORT)) != 0:
+                return True
+        time.sleep(0.2)
+    return False
+
+
+def install(extra):
+    import shutil
+    import socket
+    import subprocess
+    import winreg
+    if "windowsapps" in (sys.executable + sys.base_prefix).lower():
+        # 商店版 Python 写的注册表和文件夹是它私有的，浏览器看不到
+        raise UserError("这是微软商店版的 Python，登记的启动链接浏览器看不到。\n"
+                        "请从 python.org 装一个 Python 再双击；或者运行 python origin_bridge.py --console 临时使用。")
+    try:
+        import win32com.client  # noqa: F401
+    except ImportError:
+        print("正在安装 pywin32 …")
+        if subprocess.call([sys.executable, "-m", "pip", "install", "pywin32"]) != 0:
+            raise UserError("pywin32 没装上，请检查网络，或手动运行：\n\"%s\" -m pip install pywin32" % sys.executable)
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.isfile(pythonw):
+        raise UserError("找不到 %s" % pythonw)
+    if not ask_quit():
+        raise UserError("旧的助手还开着，请先关掉它的窗口再试一次")
+
+    os.makedirs(home_dir(), exist_ok=True)
+    target = os.path.join(home_dir(), "origin_bridge.py")
+    if os.path.normcase(os.path.abspath(__file__)) != os.path.normcase(target):
+        shutil.copyfile(os.path.abspath(__file__), target)
+    cmd = [pythonw, target, "--background"] + extra
+    # 任何网页都能打开这种链接，所以命令里不放 %1：链接的内容一概不用，能做的只有“启动助手”
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_KEY) as k:
+        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:DataPro Origin")
+        winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_KEY + "\\shell\\open\\command") as k:
+        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, " ".join('"%s"' % c for c in cmd))
+
+    # DETACHED_PROCESS：关掉这个安装窗口不影响它
+    subprocess.Popen(cmd, creationflags=0x00000008, close_fds=True, cwd=home_dir())
+    for _ in range(50):
+        with socket.socket() as c:
+            c.settimeout(0.5)
+            if c.connect_ex(("127.0.0.1", PORT)) == 0:
+                return
+        time.sleep(0.2)
+    raise UserError("装好了，但后台没启动起来，请把这个文件的内容发出来：\n" + os.path.join(home_dir(), "origin_bridge.log"))
+
+
+def uninstall():
+    import winreg
+    ask_quit()
+    for sub in ("\\shell\\open\\command", "\\shell\\open", "\\shell", ""):
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, REG_KEY + sub)
+        except FileNotFoundError:
+            pass
+    for name in ("origin_bridge.py", "origin_bridge.log"):
+        try:
+            os.remove(os.path.join(home_dir(), name))
+        except OSError:
+            pass
+
+
+def main():
+    global PORT, BACKGROUND
+    ap = argparse.ArgumentParser(description="DataPro 的 Origin 助手。不带参数 = 安装")
+    ap.add_argument("--allow", action="append", default=[], metavar="网址", help="另外允许的网页地址")
+    ap.add_argument("--console", action="store_true", help="不安装，直接在窗口里运行")
+    ap.add_argument("--background", action="store_true", help="后台运行（由网页唤起）")
+    ap.add_argument("--uninstall", action="store_true", help="卸载")
+    args = ap.parse_args()
+    extra = []
+    for u in args.allow:
+        m = re.match(r"https?://[A-Za-z0-9.\-]+(:\d+)?(?=/|$)", u)
+        if not m:
+            ap.error("网址无效：%s" % u)
+        ALLOWED.add(m[0].lower())
+        extra += ["--allow", m[0].lower()]
+
+    if args.background:
+        BACKGROUND = True
+        # pythonw 没有控制台，输出写进日志；已经有一个在跑就直接退出，别动它的日志
+        try:
+            log = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "origin_bridge.log"),
+                       "a", encoding="utf-8", buffering=1)
+            if log.tell() > 1000000:
+                log.truncate(0)
+            sys.stdout = sys.stderr = log
+        except OSError:
+            pass
+        try:
+            serve()
+        except OSError as e:
+            print("没有启动，端口 %d 打不开：%s" % (PORT, e))
+        return
+
+    if hasattr(sys.stdout, "reconfigure"):      # 控制台编码显示不了中文时不要因此崩溃
+        sys.stdout.reconfigure(errors="replace")
+    if args.console or sys.platform != "win32":
+        print("在窗口里运行，Ctrl+C 退出。")
+        try:
+            serve()
+        except OSError as e:
+            sys.exit("端口 %d 打不开（助手是不是已经开着了？）：%s" % (PORT, e))
+        return
+
+    try:
+        if args.uninstall:
+            uninstall()
+            print("已卸载。")
+        else:
+            install(extra)
+            print("\n装好了，助手已经在后台运行。\n回到 DataPro 网页点“重新读取”。以后在网页点“Origin”就会自动启动，"
+                  "这个下载的文件可以删掉。")
+    except Exception as e:
+        print("\n没有成功：%s" % (e if isinstance(e, UserError) else "%s: %s" % (type(e).__name__, e)))
+    try:
+        input("\n按回车关闭窗口")      # 双击打开的窗口不停一下就看不到结果
+    except EOFError:
+        pass
 
 
 if __name__ == "__main__":

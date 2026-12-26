@@ -4042,12 +4042,20 @@ async function originCall(op, args = {}) {
   if (!(res.version >= BRIDGE_VERSION)) throw new Error('Origin 助手版本太旧，请重新下载');
   return res;
 }
-const BRIDGE_HELP = `<div class="note"><b>还没连上 Origin 助手</b><ol>
-  <li>在装了 Origin 的 Windows 电脑上，用 Chrome 或 Edge 打开这个网页</li>
-  <li><a href="origin_bridge.py" download>下载 origin_bridge.py</a>（需要 Python）</li>
-  <li>第一次先安装依赖：<div class="cmd">pip install pywin32</div></li>
-  <li>打开 Origin 和项目，再在下载目录里运行：<div class="cmd">python origin_bridge.py</div></li>
-  <li>点“重新读取”。浏览器问是否允许访问本地网络（或本机上的应用）时，选允许</li></ol></div>`;
+const ORIGIN_LS = 'datapro-origin-installed';     // the helper has run here as an installed one, so its link works
+const BRIDGE_HELP = `<div class="note"><b>还没连上 Origin 助手</b>
+  <p style="margin:6px 0">装过了：<button class="btn small" type="button" data-olaunch>启动助手</button></p>
+  <p style="margin:6px 0 0">第一次用，在装了 Origin 的 Windows 电脑上装一次：</p><ol>
+  <li><a href="origin_bridge.py" download>下载 origin_bridge.py</a>（需要 <a href="https://www.python.org/downloads/" target="_blank" rel="noopener">Python</a>）</li>
+  <li>双击它，等窗口里显示“装好了”</li>
+  <li>回到这里点“重新读取”。浏览器问是否允许访问本地网络（或本机上的应用）时，选允许</li></ol>
+  <p style="margin:0">用 Chrome 或 Edge。以后点“Origin”会自动启动助手，不用再做这些。</p></div>`;
+// registered by the helper's installer; opening it only starts the helper
+function launchBridge() {
+  const a = document.createElement('a');
+  a.href = 'datapro-origin://start';
+  document.body.append(a); a.click(); a.remove();
+}
 const ORIGIN_TARGET = `<div class="grid2"><label>Graph<select name="ograph"><option value="">当前窗口</option></select></label>
   <label>图层<select name="olayer"><option value="1">1</option></select></label></div>
   <div class="inline"><label class="chkline" data-online><input type="checkbox" name="oall">本图所有图层</label>
@@ -4056,7 +4064,7 @@ const ORIGIN_TARGET = `<div class="grid2"><label>Graph<select name="ograph"><opt
 // everything marked data-online stays hidden until the helper has answered.
 function originTarget(form, onChange = () => {}) {
   const el = form.elements, st = form.querySelector('[data-ostate]');
-  let info = null;
+  let info = null, run = 0;
   const graph = () => info && info.graphs.find(g => g.name === el.ograph.value);
   const online = on => form.querySelectorAll('[data-online]').forEach(e => { e.hidden = !on; });
   const layers = () => {
@@ -4074,12 +4082,30 @@ function originTarget(form, onChange = () => {}) {
     },
     call: async (op, args) => {
       try { return await originCall(op, args); }
-      catch (e) { if (e.offline) offline(e); throw e; }
+      catch (e) {
+        if (!e.offline) throw e;
+        api.load();        // it leaves after an hour without work; bring it back
+        throw new Error('Origin 助手没在运行，正在重新连接，连上后请再点一次');
+      }
     },
-    load: async () => {
+    load: async (launch = !!lsGet(ORIGIN_LS)) => {
+      const me = ++run;
       if (inFrame) { online(false); st.innerHTML = '<p class="note">控制 Origin 只能在独立网页版里用；这里可以复制 LabTalk。</p>'; return; }
       st.innerHTML = '<p class="note">正在连接 Origin…</p>';
-      try { info = await originCall('status'); } catch (e) { offline(e); return; }
+      for (let until = 0; ;) {
+        let got, err;
+        try { got = await originCall('status'); } catch (e) { err = e; }
+        if (me !== run || !form.isConnected) return;       // a newer attempt took over, or the dialog was closed
+        if (got) { info = got; break; }
+        if (!err.offline || !launch || (until && Date.now() > until)) { offline(err); return; }
+        if (!until) {
+          until = Date.now() + 25e3;
+          st.innerHTML = '<p class="note">正在启动 Origin 助手…浏览器问是否打开时，选打开，并勾上“始终允许”。</p>';
+          launchBridge();
+        }
+        await new Promise(r => setTimeout(r, 700));
+      }
+      if (info.installed) lsSet(ORIGIN_LS, true);
       const keep = el.ograph.value;
       el.ograph.innerHTML = info.graphs.map(g => `<option value="${esc(g.name)}">${esc(g.name)}${g.title && g.title !== g.name ? `（${esc(g.title)}）` : ''}</option>`).join('') || '<option value="">没有 Graph 窗口</option>';
       const pick = [keep, info.active].find(n => info.graphs.some(g => g.name === n));
@@ -4098,6 +4124,7 @@ function originTarget(form, onChange = () => {}) {
   el.olayer.addEventListener('change', () => onChange());
   el.oall.addEventListener('change', () => onChange());
   form.querySelector('[data-oload]').addEventListener('click', () => api.load());
+  st.addEventListener('click', e => { if (e.target.closest('[data-olaunch]')) api.load(true); });
   online(false);
   return api;
 }
