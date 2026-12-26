@@ -4033,7 +4033,7 @@ function openMapView(M, s) {
 
 // ------------------------------------------------------------------ Origin, through the local helper
 // The page cannot reach COM, so origin_bridge.py runs next to Origin and listens on this computer only.
-const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1, BRIDGE_LATEST = 6;
+const BRIDGE = 'http://127.0.0.1:8765/', BRIDGE_VERSION = 1, BRIDGE_LATEST = 7;
 async function originCall(op, args = {}) {
   let res, resp;
   try {
@@ -4059,7 +4059,7 @@ function launchBridge() {
   a.href = 'datapro-origin://start';
   document.body.append(a); a.click(); a.remove();
 }
-const bridgeUpdate = v => (v >= BRIDGE_LATEST ? '' : `<p class="warn">助手有新版本，更新后才能用全部功能（送到 Origin、散点图、打开 Origin）：
+const bridgeUpdate = v => (v >= BRIDGE_LATEST ? '' : `<p class="warn">助手有新版本，更新后才能用全部功能：
   <a href="origin_bridge.py" download>下载 origin_bridge.py</a>，双击它，等窗口显示“装好了”，再点“重新读取”。</p>`);
 const ORIGIN_TARGET = `<div class="grid2"><label>Graph<select name="ograph"><option value="">当前窗口</option></select></label>
   <label>图层<select name="olayer"><option value="1">1</option></select></label></div>
@@ -4218,7 +4218,12 @@ function originSheet() {
   return sheet('Origin', '', body, [{ label: '关闭', value: null }], (scrim, close) => {
     const form = scrim.querySelector('form'), q = s => form.querySelector(s), el = form.elements;
     form.onsubmit = e => e.preventDefault();
-    let preset = lsGet(PRESET_LS) || { source: '', screen_px_per_mm: null, props: {} };
+    let preset = lsGet(PRESET_LS) || { v: 2, source: '', screen_px_per_mm: null, props: {} };
+    // fonts used to be off by default; let presets kept from then follow the new default
+    if (!preset.v) {
+      for (const p of Object.keys(preset.props)) if (/\.(font|bold)$/.test(p) && !Number(preset.props[p].on)) preset.props[p] = { on: 1, value: preset.props[p].value };
+      preset.v = 2;
+    }
     const rowsOf = () => [...form.querySelectorAll('[data-prop]')];
     const collect = () => {
       preset.props = Object.fromEntries(rowsOf().map(e => [e.dataset.prop, { on: e.querySelector('[type=checkbox]').checked ? 1 : 0, value: e.querySelector('[type=text]').value.trim() }]));
@@ -4293,7 +4298,7 @@ function originSheet() {
         const o = await target.call('preset_write', { targets, values, px_per_mm: el.pfix.checked ? preset.screen_px_per_mm : null });
         const bad = o.results.filter(x => x.bad.length);
         result((bad.length ? bad.map(x => `${x.graph} 图层 ${x.layer}：${x.bad.length} 项没写进去（${x.bad.slice(0, 5).map(b => `${b.prop} 目标 ${b.want}，读回 ${b.got}`).join('；')}）`).join('\n')
-          : `${targets.length} 个图层，每个 ${Object.keys(values).length} 项，读回核对一致`)
+          : `${targets.length} 个图层，写入 ${o.results.map(x => x.n).join('、')} 项，读回核对一致`)
           + o.results.filter((x, i, a) => x.mm && a.findIndex(y => y.graph === x.graph) === i).map(x => `\n${x.graph} 的页面：${x.mm.map(v => v.toFixed(1)).join(' × ')} mm`).join('') + notes(o), bad.length > 0);
       },
       psave: async () => { collect(); await saveFile(`origin_preset_${stamp()}.json`, JSON.stringify(preset, null, 2)); },
@@ -4317,7 +4322,7 @@ function originSheet() {
       try {
         const d = JSON.parse(await file.text());
         if (!d || typeof d.props !== 'object' || !d.props) throw new Error('不是格式预设文件');
-        preset = { source: d.source || file.name, screen_px_per_mm: d.screen_px_per_mm || null, props: d.props };
+        preset = { v: 2, source: d.source || file.name, screen_px_per_mm: d.screen_px_per_mm || null, props: d.props };
         lsSet(PRESET_LS, preset); renderProps();
       } catch (err) { toast('载入失败：' + err.message); }
     };
